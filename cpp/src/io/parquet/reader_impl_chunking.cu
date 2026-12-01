@@ -18,6 +18,7 @@
 #include <thrust/gather.h>
 #include <thrust/transform_scan.h>
 
+#include <functional>
 #include <numeric>
 
 namespace cudf::io::parquet::detail {
@@ -543,8 +544,23 @@ void reader_impl::compute_input_passes(read_mode mode)
       ? static_cast<size_t>(_input_pass_read_limit * input_limit_compression_reserve)
       : std::numeric_limits<std::size_t>::max();
 
+  // A pass loads only the column chunks of the input columns, which `create_global_chunk_info`
+  // laid out row group by row group. Sizing a row group by every column its file stores would
+  // close passes early when a read selects a few columns of a wide table.
+  auto const num_input_columns = _input_columns.size();
+  std::vector<row_group_info> input_row_groups(row_groups_info.begin(), row_groups_info.end());
+  for (std::size_t rg = 0; rg < input_row_groups.size(); ++rg) {
+    auto const first = _file_itm_data.chunks.begin() + rg * num_input_columns;
+    input_row_groups[rg].compressed_size =
+      std::transform_reduce(first,
+                            first + num_input_columns,
+                            std::size_t{0},
+                            std::plus<>{},
+                            [](ColumnChunkDesc const& chunk) { return chunk.compressed_size; });
+  }
+
   auto pass_data =
-    compute_row_group_passes(row_groups_info, comp_read_limit, _file_itm_data.global_skip_rows);
+    compute_row_group_passes(input_row_groups, comp_read_limit, _file_itm_data.global_skip_rows);
 
   _file_itm_data.input_pass_row_group_offsets = std::move(pass_data.pass_row_group_offsets);
   _file_itm_data.input_pass_start_row_count   = std::move(pass_data.pass_start_row_counts);
