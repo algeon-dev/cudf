@@ -6,6 +6,7 @@
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/debug_utilities.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/testing_main.hpp>
 #include <cudf_test/type_lists.hpp>
 
@@ -22,7 +23,9 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
+#include <rmm/cuda_stream.hpp>
 #include <rmm/exec_policy.hpp>
+#include <rmm/mr/statistics_resource_adaptor.hpp>
 
 #include <thrust/device_vector.h>
 #include <thrust/execution_policy.h>
@@ -33,12 +36,14 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <numeric>
 #include <random>
 #include <span>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -62,6 +67,14 @@ auto const col_ref_right_0 = cudf::ast::column_reference(0, cudf::ast::table_ref
 // Common expressions.
 auto left_zero_eq_right_zero =
   cudf::ast::operation(cudf::ast::ast_operator::EQUAL, col_ref_left_0, col_ref_right_0);
+
+// Copy a single index vector to the host in ascending order for order-insensitive comparison.
+inline std::vector<cudf::size_type> sorted_indices(SingleJoinReturn const& result)
+{
+  auto indices = cudf::detail::make_std_vector(*result, cudf::get_default_stream());
+  std::sort(indices.begin(), indices.end());
+  return indices;
+}
 
 // Helper to generate JIT predicate for simple column comparison
 template <typename T>
@@ -761,6 +774,78 @@ TYPED_TEST(MixedInnerJoinTest, SizeBasedInnerJoinRegression)
 }
 
 using MixedInnerJoinTest2 = MixedInnerJoinTest<int32_t>;
+
+TEST_F(MixedInnerJoinTest2, RetainedContributionStateMaterializesExactOutput)
+{
+  auto const col_ref_left_1  = cudf::ast::column_reference(1, cudf::ast::table_reference::LEFT);
+  auto const col_ref_right_1 = cudf::ast::column_reference(1, cudf::ast::table_reference::RIGHT);
+  auto condition =
+    cudf::ast::operation(cudf::ast::ast_operator::GREATER, col_ref_left_1, col_ref_right_1);
+
+  cudf::test::fixed_width_column_wrapper<int32_t> left_key{{0, 1, 1}, {true, false, true}};
+  cudf::test::fixed_width_column_wrapper<int32_t> right_key{{0, 1}, {true, false}};
+  cudf::test::fixed_width_column_wrapper<int32_t> left_filter{5, 6, 7};
+  cudf::test::fixed_width_column_wrapper<int32_t> right_filter{1, 2};
+
+  cudf::table_view left_equality{{left_key}};
+  cudf::table_view right_equality{{right_key}};
+  cudf::table_view left_conditional{{left_key, left_filter}};
+  cudf::table_view right_conditional{{right_key, right_filter}};
+
+  auto const stream = cudf::get_default_stream();
+  auto supplied_mr  = rmm::mr::statistics_resource_adaptor{cudf::get_current_device_resource_ref()};
+  auto const mr     = rmm::device_async_resource_ref{supplied_mr};
+
+  auto run_retained = [&](cudf::table_view const& le,
+                          cudf::table_view const& re,
+                          cudf::table_view const& lc,
+                          cudf::table_view const& rc,
+                          cudf::null_equality null_eq,
+                          std::size_t expected_size) {
+    auto const immediate = cudf::mixed_inner_join(le, re, lc, rc, condition, null_eq);
+    auto [output_size, matches_per_row] =
+      cudf::mixed_inner_join_size(le, re, lc, rc, condition, null_eq, stream, mr);
+    EXPECT_EQ(output_size, expected_size);
+    EXPECT_EQ(output_size, immediate.first->size());
+
+    cudf::device_span<cudf::size_type const> counts_span{matches_per_row->data(),
+                                                         matches_per_row->size()};
+    auto retained = cudf::mixed_inner_join(
+      le, re, lc, rc, condition, null_eq, std::make_pair(output_size, counts_span), stream, mr);
+    stream.sync();
+    EXPECT_EQ(retained.first->size(), output_size);
+    EXPECT_EQ(retained.second->size(), output_size);
+    EXPECT_EQ(static_cast<std::size_t>(supplied_mr.get_bytes_counter().value),
+              (matches_per_row->size() + 2 * output_size) * sizeof(cudf::size_type));
+    this->compare_join_results(immediate, retained);
+  };
+
+  // The null left key matches the null right key only under null equality.
+  run_retained(left_equality,
+               right_equality,
+               left_conditional,
+               right_conditional,
+               cudf::null_equality::EQUAL,
+               2);
+  run_retained(left_equality,
+               right_equality,
+               left_conditional,
+               right_conditional,
+               cudf::null_equality::UNEQUAL,
+               1);
+
+  // An empty probe side yields zero exact output.
+  cudf::test::fixed_width_column_wrapper<int32_t> empty_key{};
+  cudf::test::fixed_width_column_wrapper<int32_t> empty_filter{};
+  run_retained(cudf::table_view{{empty_key}},
+               right_equality,
+               cudf::table_view{{empty_key, empty_filter}},
+               right_conditional,
+               cudf::null_equality::EQUAL,
+               0);
+  stream.sync();
+  EXPECT_EQ(supplied_mr.get_bytes_counter().value, 0);
+}
 TEST_F(MixedInnerJoinTest2, UnaryRightTableColumnReference)
 {
   using TypeParam            = int32_t;
@@ -1315,6 +1400,78 @@ TYPED_TEST(MixedLeftJoinTest, SizeBasedLeftJoinRegression)
 }
 
 using MixedLeftJoinTest_int32 = MixedLeftJoinTest<int32_t>;
+
+TEST_F(MixedLeftJoinTest_int32, RetainedContributionStateMaterializesExactOutput)
+{
+  auto const col_ref_left_1  = cudf::ast::column_reference(1, cudf::ast::table_reference::LEFT);
+  auto const col_ref_right_1 = cudf::ast::column_reference(1, cudf::ast::table_reference::RIGHT);
+  auto condition =
+    cudf::ast::operation(cudf::ast::ast_operator::GREATER, col_ref_left_1, col_ref_right_1);
+
+  cudf::test::fixed_width_column_wrapper<int32_t> left_key{{0, 1, 1}, {true, false, true}};
+  cudf::test::fixed_width_column_wrapper<int32_t> right_key{{0, 1}, {true, false}};
+  cudf::test::fixed_width_column_wrapper<int32_t> left_filter{5, 6, 7};
+  cudf::test::fixed_width_column_wrapper<int32_t> right_filter{1, 2};
+
+  cudf::table_view left_equality{{left_key}};
+  cudf::table_view right_equality{{right_key}};
+  cudf::table_view left_conditional{{left_key, left_filter}};
+  cudf::table_view right_conditional{{right_key, right_filter}};
+
+  auto const stream = cudf::get_default_stream();
+  auto supplied_mr  = rmm::mr::statistics_resource_adaptor{cudf::get_current_device_resource_ref()};
+  auto const mr     = rmm::device_async_resource_ref{supplied_mr};
+
+  auto run_retained = [&](cudf::table_view const& le,
+                          cudf::table_view const& re,
+                          cudf::table_view const& lc,
+                          cudf::table_view const& rc,
+                          cudf::null_equality null_eq,
+                          std::size_t expected_size) {
+    auto const immediate = cudf::mixed_left_join(le, re, lc, rc, condition, null_eq);
+    auto [output_size, matches_per_row] =
+      cudf::mixed_left_join_size(le, re, lc, rc, condition, null_eq, stream, mr);
+    EXPECT_EQ(output_size, expected_size);
+    EXPECT_EQ(output_size, immediate.first->size());
+
+    cudf::device_span<cudf::size_type const> counts_span{matches_per_row->data(),
+                                                         matches_per_row->size()};
+    auto retained = cudf::mixed_left_join(
+      le, re, lc, rc, condition, null_eq, std::make_pair(output_size, counts_span), stream, mr);
+    stream.sync();
+    EXPECT_EQ(retained.first->size(), output_size);
+    EXPECT_EQ(retained.second->size(), output_size);
+    EXPECT_EQ(static_cast<std::size_t>(supplied_mr.get_bytes_counter().value),
+              (matches_per_row->size() + 2 * output_size) * sizeof(cudf::size_type));
+    this->compare_join_results(immediate, retained);
+  };
+
+  // The null left key matches the null right key only under null equality.
+  run_retained(left_equality,
+               right_equality,
+               left_conditional,
+               right_conditional,
+               cudf::null_equality::EQUAL,
+               3);
+  run_retained(left_equality,
+               right_equality,
+               left_conditional,
+               right_conditional,
+               cudf::null_equality::UNEQUAL,
+               3);
+
+  // An empty build side yields one unmatched pair per left row.
+  cudf::test::fixed_width_column_wrapper<int32_t> empty_key{};
+  cudf::test::fixed_width_column_wrapper<int32_t> empty_filter{};
+  run_retained(left_equality,
+               cudf::table_view{{empty_key}},
+               left_conditional,
+               cudf::table_view{{empty_key, empty_filter}},
+               cudf::null_equality::EQUAL,
+               3);
+  stream.sync();
+  EXPECT_EQ(supplied_mr.get_bytes_counter().value, 0);
+}
 TEST_F(MixedLeftJoinTest_int32, ReinsertFilteredRows)
 {
   // Use int32_t specifically - this type works well with AST MOD operations
@@ -1740,6 +1897,57 @@ struct MixedLeftSemiJoinTest : public MixedJoinSingleReturnTest<T> {
 
 TYPED_TEST_SUITE(MixedLeftSemiJoinTest, cudf::test::IntegralTypesNotBool);
 
+using MixedLeftSemiJoinTest_int32 = MixedLeftSemiJoinTest<int32_t>;
+
+TEST_F(MixedLeftSemiJoinTest_int32, RetainedSizeDataMaterializesSemiJoin)
+{
+  auto const col_ref_left  = cudf::ast::column_reference(0, cudf::ast::table_reference::LEFT);
+  auto const col_ref_right = cudf::ast::column_reference(0, cudf::ast::table_reference::RIGHT);
+  auto predicate = cudf::ast::operation(cudf::ast::ast_operator::LESS, col_ref_left, col_ref_right);
+
+  cudf::test::fixed_width_column_wrapper<int32_t> left_key{{1, 2, 3}, {true, false, true}};
+  cudf::test::fixed_width_column_wrapper<int32_t> right_key{{1, 2}, {true, false}};
+  cudf::test::fixed_width_column_wrapper<int32_t> left_filter{1, 5, 9};
+  cudf::test::fixed_width_column_wrapper<int32_t> right_filter{2, 7};
+
+  cudf::table_view left_equality{{left_key}};
+  cudf::table_view right_equality{{right_key}};
+  cudf::table_view left_conditional{{left_filter}};
+  cudf::table_view right_conditional{{right_filter}};
+
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+
+  auto expect_retained_matches_immediate = [&](cudf::null_equality null_eq,
+                                               std::vector<cudf::size_type> const& expected) {
+    auto retained         = cudf::mixed_left_semi_join_size(left_equality,
+                                                    right_equality,
+                                                    left_conditional,
+                                                    right_conditional,
+                                                    predicate,
+                                                    null_eq,
+                                                    stream,
+                                                    mr);
+    auto const immediate  = cudf::mixed_left_semi_join(left_equality,
+                                                      right_equality,
+                                                      left_conditional,
+                                                      right_conditional,
+                                                      predicate,
+                                                      null_eq,
+                                                      stream,
+                                                      mr);
+    auto retained_indices = retained->materialize_indices(stream, mr);
+    EXPECT_EQ(retained->output_size(), immediate->size());
+    ASSERT_EQ(retained_indices->size(), retained->output_size());
+    EXPECT_EQ(sorted_indices(retained_indices), expected);
+    EXPECT_EQ(sorted_indices(immediate), expected);
+  };
+
+  // The null left key matches the null right key only under null equality.
+  expect_retained_matches_immediate(cudf::null_equality::EQUAL, {0, 1});
+  expect_retained_matches_immediate(cudf::null_equality::UNEQUAL, {0});
+}
+
 TYPED_TEST(MixedLeftSemiJoinTest, BasicEquality)
 {
   this->test({{0, 1, 2}, {3, 4, 5}, {10, 20, 30}},
@@ -2059,6 +2267,57 @@ struct MixedLeftAntiJoinTest : public MixedJoinSingleReturnTest<T> {
 
 TYPED_TEST_SUITE(MixedLeftAntiJoinTest, cudf::test::IntegralTypesNotBool);
 
+using MixedLeftAntiJoinTest_int32 = MixedLeftAntiJoinTest<int32_t>;
+
+TEST_F(MixedLeftAntiJoinTest_int32, RetainedSizeDataMaterializesAntiJoin)
+{
+  auto const col_ref_left  = cudf::ast::column_reference(0, cudf::ast::table_reference::LEFT);
+  auto const col_ref_right = cudf::ast::column_reference(0, cudf::ast::table_reference::RIGHT);
+  auto predicate = cudf::ast::operation(cudf::ast::ast_operator::LESS, col_ref_left, col_ref_right);
+
+  cudf::test::fixed_width_column_wrapper<int32_t> left_key{{1, 2, 3}, {true, false, true}};
+  cudf::test::fixed_width_column_wrapper<int32_t> right_key{{1, 2}, {true, false}};
+  cudf::test::fixed_width_column_wrapper<int32_t> left_filter{1, 5, 9};
+  cudf::test::fixed_width_column_wrapper<int32_t> right_filter{2, 7};
+
+  cudf::table_view left_equality{{left_key}};
+  cudf::table_view right_equality{{right_key}};
+  cudf::table_view left_conditional{{left_filter}};
+  cudf::table_view right_conditional{{right_filter}};
+
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+
+  auto expect_retained_matches_immediate = [&](cudf::null_equality null_eq,
+                                               std::vector<cudf::size_type> const& expected) {
+    auto retained         = cudf::mixed_left_anti_join_size(left_equality,
+                                                    right_equality,
+                                                    left_conditional,
+                                                    right_conditional,
+                                                    predicate,
+                                                    null_eq,
+                                                    stream,
+                                                    mr);
+    auto const immediate  = cudf::mixed_left_anti_join(left_equality,
+                                                      right_equality,
+                                                      left_conditional,
+                                                      right_conditional,
+                                                      predicate,
+                                                      null_eq,
+                                                      stream,
+                                                      mr);
+    auto retained_indices = retained->materialize_indices(stream, mr);
+    EXPECT_EQ(retained->output_size(), immediate->size());
+    ASSERT_EQ(retained_indices->size(), retained->output_size());
+    EXPECT_EQ(sorted_indices(retained_indices), expected);
+    EXPECT_EQ(sorted_indices(immediate), expected);
+  };
+
+  // The null left key is rejected only when null equality lets it match.
+  expect_retained_matches_immediate(cudf::null_equality::EQUAL, {2});
+  expect_retained_matches_immediate(cudf::null_equality::UNEQUAL, {1, 2});
+}
+
 TYPED_TEST(MixedLeftAntiJoinTest, BasicEquality)
 {
   this->test({{0, 1, 2}, {3, 4, 5}, {10, 20, 30}},
@@ -2124,6 +2383,359 @@ TYPED_TEST(MixedLeftAntiJoinTest, MixedLeftAntiJoinGatherMap)
              {1},
              left_one_greater_right_one,
              {0, 1, 3, 4, 5, 6, 9});
+}
+
+struct MixedJoinRetainedStateTest : public cudf::test::BaseFixture {
+  cudf::ast::column_reference col_ref_left{0, cudf::ast::table_reference::LEFT};
+  cudf::ast::column_reference col_ref_right{0, cudf::ast::table_reference::RIGHT};
+  cudf::ast::operation less{cudf::ast::ast_operator::LESS, col_ref_left, col_ref_right};
+};
+
+TEST_F(MixedJoinRetainedStateTest, SemiAntiSizeDataRetainsExactlyTheKeepMask)
+{
+  cudf::test::fixed_width_column_wrapper<int32_t> left_key{{1, 2, 3}, {true, false, true}};
+  cudf::test::fixed_width_column_wrapper<int32_t> right_key{{1, 2}, {true, false}};
+  cudf::test::fixed_width_column_wrapper<int32_t> left_filter{1, 5, 9};
+  cudf::test::fixed_width_column_wrapper<int32_t> right_filter{2, 7};
+
+  cudf::table_view left_equality{{left_key}};
+  cudf::table_view right_equality{{right_key}};
+  cudf::table_view left_conditional{{left_filter}};
+  cudf::table_view right_conditional{{right_filter}};
+
+  auto const stream = cudf::test::get_default_stream();
+  // Temporaries outside the retained state follow the upstream mixed semi join and may use the
+  // current resource, so it is observed rather than forbidden.
+  auto ambient_mr = rmm::mr::statistics_resource_adaptor{cudf::get_current_device_resource_ref()};
+  auto build      = cudf::test::memory_resource_test_harness{};
+  {
+    cudf::test::scoped_current_device_resource current_scope{ambient_mr};
+    auto make = [&](bool anti) {
+      auto state = anti ? cudf::mixed_left_anti_join_size(left_equality,
+                                                          right_equality,
+                                                          left_conditional,
+                                                          right_conditional,
+                                                          less,
+                                                          cudf::null_equality::UNEQUAL,
+                                                          stream,
+                                                          build.resources())
+                        : cudf::mixed_left_semi_join_size(left_equality,
+                                                          right_equality,
+                                                          left_conditional,
+                                                          right_conditional,
+                                                          less,
+                                                          cudf::null_equality::UNEQUAL,
+                                                          stream,
+                                                          build.resources());
+      build.synchronize(stream);
+      return state;
+    };
+    auto semi = make(false);
+    auto anti = make(true);
+    EXPECT_EQ(semi->output_size(), 1);
+    EXPECT_EQ(anti->output_size(), 2);
+    // Each state retains one Boolean per left row and nothing else.
+    EXPECT_EQ(static_cast<std::size_t>(build.output_mr().get_bytes_counter().value),
+              2 * left_equality.num_rows() * sizeof(bool));
+    build.expect_temporary_allocations_released(stream);
+    EXPECT_EQ(ambient_mr.get_bytes_counter().value, 0);
+
+    for (auto const* state : {semi.get(), anti.get()}) {
+      auto output  = cudf::test::memory_resource_test_harness{};
+      auto indices = state->materialize_indices(stream, output.resources());
+      output.expect_resource_usage(state->output_size() * sizeof(cudf::size_type),
+                                   {cudf::test::output_allocation_expectation::EXACT,
+                                    cudf::test::temporary_allocation_expectation::SOME},
+                                   stream);
+      indices.reset();
+      output.expect_no_live_allocations(stream);
+    }
+  }
+  build.expect_no_live_allocations(stream);
+  EXPECT_EQ(ambient_mr.get_bytes_counter().value, 0);
+}
+
+TEST_F(MixedJoinRetainedStateTest, SemiAntiEmptyInputsRetainNoDeviceState)
+{
+  cudf::test::fixed_width_column_wrapper<int32_t> left_key{1, 2, 3};
+  cudf::test::fixed_width_column_wrapper<int32_t> right_key{1, 2};
+  cudf::test::fixed_width_column_wrapper<int32_t> left_filter{1, 5, 9};
+  cudf::test::fixed_width_column_wrapper<int32_t> right_filter{2, 4};
+  cudf::test::fixed_width_column_wrapper<int32_t> empty_key{};
+  cudf::test::fixed_width_column_wrapper<int32_t> empty_filter{};
+
+  auto const stream = cudf::test::get_default_stream();
+
+  auto expect_empty_state = [&](cudf::table_view left_equality,
+                                cudf::table_view right_equality,
+                                cudf::table_view left_conditional,
+                                cudf::table_view right_conditional,
+                                bool anti,
+                                std::vector<cudf::size_type> const& expected) {
+    auto build  = cudf::test::memory_resource_test_harness{};
+    auto output = cudf::test::memory_resource_test_harness{};
+    auto state  = [&] {
+      auto guard  = build.fail_on_current_device_resource_use();
+      auto result = anti ? cudf::mixed_left_anti_join_size(left_equality,
+                                                           right_equality,
+                                                           left_conditional,
+                                                           right_conditional,
+                                                           less,
+                                                           cudf::null_equality::EQUAL,
+                                                           stream,
+                                                           build.resources())
+                          : cudf::mixed_left_semi_join_size(left_equality,
+                                                           right_equality,
+                                                           left_conditional,
+                                                           right_conditional,
+                                                           less,
+                                                           cudf::null_equality::EQUAL,
+                                                           stream,
+                                                           build.resources());
+      build.synchronize(stream);
+      return result;
+    }();
+    EXPECT_EQ(state->output_size(), expected.size());
+    build.expect_resource_usage(0, {}, stream);
+
+    cudf::test::expect_api_uses_memory_resources(
+      output,
+      [&](cudf::memory_resources mr) { return state->materialize_indices(stream, mr); },
+      [](auto const& result) { return result->size() * sizeof(cudf::size_type); },
+      [&](auto const& result) { EXPECT_EQ(sorted_indices(result), expected); },
+      {},
+      stream);
+  };
+
+  // Empty build side: semi selects nothing, anti selects every left row.
+  expect_empty_state(cudf::table_view{{left_key}},
+                     cudf::table_view{{empty_key}},
+                     cudf::table_view{{left_filter}},
+                     cudf::table_view{{empty_filter}},
+                     false,
+                     {});
+  expect_empty_state(cudf::table_view{{left_key}},
+                     cudf::table_view{{empty_key}},
+                     cudf::table_view{{left_filter}},
+                     cudf::table_view{{empty_filter}},
+                     true,
+                     {0, 1, 2});
+  // Empty probe side: both joins select nothing.
+  for (bool anti : {false, true}) {
+    expect_empty_state(cudf::table_view{{empty_key}},
+                       cudf::table_view{{right_key}},
+                       cudf::table_view{{empty_filter}},
+                       cudf::table_view{{right_filter}},
+                       anti,
+                       {});
+  }
+}
+
+TEST_F(MixedJoinRetainedStateTest, SemiAntiFailedSizeComputationReleasesMemory)
+{
+  auto non_boolean_predicate =
+    cudf::ast::operation(cudf::ast::ast_operator::ADD, col_ref_left, col_ref_right);
+
+  cudf::test::fixed_width_column_wrapper<int32_t> left_key{1, 2, 3};
+  cudf::test::fixed_width_column_wrapper<int32_t> right_key{1, 2};
+  cudf::test::fixed_width_column_wrapper<int32_t> left_filter{1, 5, 9};
+  cudf::test::fixed_width_column_wrapper<int32_t> right_filter{2, 4};
+
+  cudf::table_view left_equality{{left_key}};
+  cudf::table_view right_equality{{right_key}};
+  cudf::table_view left_conditional{{left_filter}};
+  cudf::table_view right_conditional{{right_filter}};
+
+  auto const stream = cudf::test::get_default_stream();
+  auto ambient_mr   = rmm::mr::statistics_resource_adaptor{cudf::get_current_device_resource_ref()};
+  auto build        = cudf::test::memory_resource_test_harness{};
+  {
+    cudf::test::scoped_current_device_resource current_scope{ambient_mr};
+    EXPECT_THROW((void)cudf::mixed_left_semi_join_size(left_equality,
+                                                       right_equality,
+                                                       left_conditional,
+                                                       right_conditional,
+                                                       non_boolean_predicate,
+                                                       cudf::null_equality::EQUAL,
+                                                       stream,
+                                                       build.resources()),
+                 cudf::logic_error);
+    EXPECT_THROW((void)cudf::mixed_left_anti_join_size(left_equality,
+                                                       right_equality,
+                                                       left_conditional,
+                                                       right_conditional,
+                                                       non_boolean_predicate,
+                                                       cudf::null_equality::EQUAL,
+                                                       stream,
+                                                       build.resources()),
+                 cudf::logic_error);
+    build.synchronize(stream);
+  }
+  build.expect_no_live_allocations(stream);
+  EXPECT_EQ(ambient_mr.get_bytes_counter().value, 0);
+}
+
+TEST_F(MixedJoinRetainedStateTest, LeftStateAccumulatesMatchesAcrossRightBatches)
+{
+  // Left rows 1 and 2 share a key; row 3 has a null key; row 4 matches no right key.
+  cudf::test::fixed_width_column_wrapper<int32_t> left_key{{1, 2, 2, 0, 5},
+                                                           {true, true, true, false, true}};
+  cudf::test::fixed_width_column_wrapper<int32_t> left_filter{1, 4, 8, 1, 1};
+  // Batch 1 matches left row 1 only; batch 2 matches left rows 0 and 2 and, under null
+  // equality, the null-key left row 3. Left row 0 also fails a candidate in batch 1.
+  cudf::test::fixed_width_column_wrapper<int32_t> right_key_1{1, 2, 7};
+  cudf::test::fixed_width_column_wrapper<int32_t> right_filter_1{0, 5, 9};
+  cudf::test::fixed_width_column_wrapper<int32_t> right_key_2{{2, 1, 0}, {true, true, false}};
+  cudf::test::fixed_width_column_wrapper<int32_t> right_filter_2{9, 3, 2};
+  cudf::test::fixed_width_column_wrapper<int32_t> right_key_all{
+    {1, 2, 7, 2, 1, 0}, {true, true, true, true, true, false}};
+  cudf::test::fixed_width_column_wrapper<int32_t> right_filter_all{0, 5, 9, 9, 3, 2};
+
+  cudf::table_view left_equality{{left_key}};
+  cudf::table_view left_conditional{{left_filter}};
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+
+  for (auto null_eq : {cudf::null_equality::EQUAL, cudf::null_equality::UNEQUAL}) {
+    for (bool anti : {false, true}) {
+      SCOPED_TRACE(std::string{anti ? "anti" : "semi"} +
+                   (null_eq == cudf::null_equality::EQUAL ? " nulls equal" : " nulls unequal"));
+      auto const oracle = anti ? cudf::mixed_left_anti_join(left_equality,
+                                                            cudf::table_view{{right_key_all}},
+                                                            left_conditional,
+                                                            cudf::table_view{{right_filter_all}},
+                                                            less,
+                                                            null_eq)
+                               : cudf::mixed_left_semi_join(left_equality,
+                                                            cudf::table_view{{right_key_all}},
+                                                            left_conditional,
+                                                            cudf::table_view{{right_filter_all}},
+                                                            less,
+                                                            null_eq);
+
+      cudf::mixed_left_join_state state{left_equality, left_conditional, null_eq, stream, mr};
+      state.consume(
+        cudf::table_view{{right_key_1}}, cudf::table_view{{right_filter_1}}, less, stream, mr);
+      state.consume(
+        cudf::table_view{{right_key_2}}, cudf::table_view{{right_filter_2}}, less, stream, mr);
+      EXPECT_THROW((void)state.output_size(), cudf::logic_error);
+      state.seal(anti, stream, mr);
+      EXPECT_THROW(state.seal(anti, stream, mr), cudf::logic_error);
+      EXPECT_THROW(
+        state.consume(
+          cudf::table_view{{right_key_1}}, cudf::table_view{{right_filter_1}}, less, stream, mr),
+        cudf::logic_error);
+
+      auto const indices = state.materialize_indices(stream, mr);
+      EXPECT_EQ(state.output_size(), oracle->size());
+      ASSERT_EQ(indices->size(), state.output_size());
+      EXPECT_EQ(sorted_indices(indices), sorted_indices(oracle));
+      std::vector<cudf::size_type> const semi_expected =
+        null_eq == cudf::null_equality::EQUAL ? std::vector<cudf::size_type>{0, 1, 2, 3}
+                                              : std::vector<cudf::size_type>{0, 1, 2};
+      std::vector<cudf::size_type> const anti_expected = null_eq == cudf::null_equality::EQUAL
+                                                           ? std::vector<cudf::size_type>{4}
+                                                           : std::vector<cudf::size_type>{3, 4};
+      EXPECT_EQ(sorted_indices(indices), anti ? anti_expected : semi_expected);
+    }
+  }
+}
+
+TEST_F(MixedJoinRetainedStateTest, LeftStateRetainsOnlyConstructionAllocations)
+{
+  cudf::test::fixed_width_column_wrapper<int32_t> left_key{1, 2, 2, 5};
+  cudf::test::fixed_width_column_wrapper<int32_t> left_filter{1, 4, 8, 1};
+  cudf::test::fixed_width_column_wrapper<int32_t> right_key{1, 2, 7};
+  cudf::test::fixed_width_column_wrapper<int32_t> right_filter{3, 5, 9};
+  cudf::table_view left_equality{{left_key}};
+  cudf::table_view left_conditional{{left_filter}};
+  auto const stream    = cudf::test::get_default_stream();
+  auto const left_rows = static_cast<std::size_t>(left_equality.num_rows());
+  auto build           = cudf::test::memory_resource_test_harness{};
+  auto step            = cudf::test::memory_resource_test_harness{};
+  auto output          = cudf::test::memory_resource_test_harness{};
+  {
+    auto state = [&] {
+      auto guard  = build.fail_on_current_device_resource_use();
+      auto result = std::make_unique<cudf::mixed_left_join_state>(
+        left_equality, left_conditional, cudf::null_equality::EQUAL, stream, build.resources());
+      build.synchronize(stream);
+      return result;
+    }();
+    auto const retained = build.expect_output_allocations_live(stream).value;
+    // Hash chain heads (one bucket per row, rounded to a power of two), next links and match
+    // flags are a lower bound; the preprocessed keys and conditional device view add to it.
+    EXPECT_GE(static_cast<std::size_t>(retained),
+              (std::bit_ceil(left_rows) + left_rows) * sizeof(cudf::size_type) +
+                left_rows * sizeof(uint32_t));
+    build.expect_temporary_allocations_released(stream);
+
+    {
+      auto guard = step.fail_on_current_device_resource_use();
+      state->consume(cudf::table_view{{right_key}},
+                     cudf::table_view{{right_filter}},
+                     less,
+                     stream,
+                     step.resources());
+      state->seal(false, stream, step.resources());
+      step.synchronize(stream);
+    }
+    step.expect_resource_usage(0,
+                               {cudf::test::output_allocation_expectation::EXACT,
+                                cudf::test::temporary_allocation_expectation::SOME},
+                               stream);
+    EXPECT_EQ(build.output_mr().get_bytes_counter().value, retained);
+    EXPECT_EQ(state->output_size(), 2);
+
+    cudf::test::expect_api_uses_memory_resources(
+      output,
+      [&](cudf::memory_resources mr) { return state->materialize_indices(stream, mr); },
+      [&](auto const&) { return state->output_size() * sizeof(cudf::size_type); },
+      [&](auto const& result) {
+        EXPECT_EQ(sorted_indices(result), (std::vector<cudf::size_type>{0, 1}));
+      },
+      {cudf::test::output_allocation_expectation::EXACT,
+       cudf::test::temporary_allocation_expectation::SOME},
+      stream);
+    EXPECT_EQ(build.output_mr().get_bytes_counter().value, retained);
+  }
+  build.expect_no_live_allocations(stream);
+}
+
+TEST_F(MixedJoinRetainedStateTest, LeftStateRejectsInvalidInputsWithoutAllocating)
+{
+  cudf::test::fixed_width_column_wrapper<int32_t> left_key{1, 2};
+  cudf::test::fixed_width_column_wrapper<int32_t> left_filter{1, 4, 8};
+  cudf::test::fixed_width_column_wrapper<int64_t> right_key{1, 2};
+  cudf::test::fixed_width_column_wrapper<int32_t> right_filter{3, 5};
+  auto const stream = cudf::test::get_default_stream();
+  auto build        = cudf::test::memory_resource_test_harness{};
+  {
+    auto guard = build.fail_on_current_device_resource_use();
+    EXPECT_THROW((void)cudf::mixed_left_join_state(cudf::table_view{{left_key}},
+                                                   cudf::table_view{{left_filter}},
+                                                   cudf::null_equality::EQUAL,
+                                                   stream,
+                                                   build.resources()),
+                 cudf::logic_error);
+    EXPECT_THROW((void)cudf::mixed_left_join_state(cudf::table_view{},
+                                                   cudf::table_view{},
+                                                   cudf::null_equality::EQUAL,
+                                                   stream,
+                                                   build.resources()),
+                 cudf::logic_error);
+  }
+  build.expect_resource_usage(0, {}, stream);
+
+  cudf::table_view const left{{left_key}};
+  cudf::mixed_left_join_state state{
+    left, left, cudf::null_equality::EQUAL, stream, cudf::get_current_device_resource_ref()};
+  EXPECT_THROW(state.consume(cudf::table_view{{right_key}},
+                             cudf::table_view{{right_filter}},
+                             less,
+                             stream,
+                             cudf::get_current_device_resource_ref()),
+               cudf::logic_error);
 }
 
 struct FilteredFullJoinTest : public cudf::test::BaseFixture {
