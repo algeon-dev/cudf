@@ -46,6 +46,13 @@ struct regex_device_builder {
     return detail::reprog_device::create(p._impl->prog, stream);
   }
 
+  static auto create_prog_device(regex_program const& p,
+                                 cuda::stream_ref stream,
+                                 rmm::device_async_resource_ref mr)
+  {
+    return detail::reprog_device::create(p._impl->prog, stream, mr);
+  }
+
   static auto create_gkprog_device(regex_program const& p, cuda::stream_ref stream)
   {
     CUDF_EXPECTS(glushkov_fast_path_supported(p), "fast-path not supported");

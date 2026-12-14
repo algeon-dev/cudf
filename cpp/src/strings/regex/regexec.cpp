@@ -39,6 +39,12 @@ reprog_device::reprog_device(reprog const& prog)
 std::unique_ptr<reprog_device, std::function<void(reprog_device*)>> reprog_device::create(
   reprog const& h_prog, cuda::stream_ref stream)
 {
+  return create(h_prog, stream, cudf::get_current_device_resource_ref());
+}
+
+std::unique_ptr<reprog_device, std::function<void(reprog_device*)>> reprog_device::create(
+  reprog const& h_prog, cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+{
   // compute size to hold all the member data
   auto const insts_count   = h_prog.insts_count();
   auto const classes_count = h_prog.classes_count();
@@ -61,12 +67,10 @@ std::unique_ptr<reprog_device, std::function<void(reprog_device*)>> reprog_devic
   // allocate memory to store all the prog data in a flat contiguous buffer
   auto h_buffer =
     cudf::detail::make_host_vector<u_char>(memsize, stream);  // copy everything into here;
-  auto h_ptr    = h_buffer.data();                            // this is our running host ptr;
-  auto d_buffer = new cuda::device_buffer<u_char>(stream,
-                                                  cudf::get_current_device_resource_ref(),
-                                                  memsize,
-                                                  cuda::no_init);  // output device memory;
-  auto d_ptr    = d_buffer->data();                                // running device pointer
+  auto h_ptr = h_buffer.data();                               // this is our running host ptr;
+  auto d_buffer =
+    new cuda::device_buffer<u_char>(stream, mr, memsize, cuda::no_init);  // output device memory;
+  auto d_ptr = d_buffer->data();                                          // running device pointer
 
   // create our device object; this is managed separately and returned to the caller
   auto* d_prog = new reprog_device(h_prog);

@@ -9,10 +9,14 @@
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 
 #include <cudf/strings/regex/regex_program.hpp>
 #include <cudf/strings/replace_re.hpp>
 #include <cudf/strings/strings_column_view.hpp>
+
+#include <rmm/cuda_stream.hpp>
+#include <rmm/mr/statistics_resource_adaptor.hpp>
 
 #include <cuda/iterator>
 
@@ -408,6 +412,122 @@ TEST_F(StringsReplaceRegexTest, ReplaceBackrefsRegexErrorTest)
   EXPECT_THROW(cudf::strings::replace_with_backrefs(view, *prog, "\\1"), cudf::logic_error);
   prog = cudf::strings::regex_program::create("(\\w)");
   EXPECT_THROW(cudf::strings::replace_with_backrefs(view, *prog, ""), cudf::logic_error);
+}
+
+TEST_F(StringsReplaceRegexTest, PreparedBackrefsMatchesReplaceWithBackrefs)
+{
+  cudf::test::strings_column_wrapper input({"abc-123", "", "def-456 ghi-7", "none"},
+                                           {true, false, true, true});
+  auto view   = cudf::strings_column_view(input);
+  auto prog   = cudf::strings::regex_program::create("([a-z]+)-(\\d+)");
+  auto stream = cudf::test::get_default_stream();
+  auto mr     = cudf::get_current_device_resource_ref();
+
+  auto expected  = cudf::strings::replace_with_backrefs(view, *prog, "\\2/\\1", stream, mr);
+  auto* prepared = cudf::strings::prepare_replace_with_backrefs(view, *prog, "\\2/\\1", stream, mr);
+  auto const facts = cudf::strings::get_replace_with_backrefs_prepared_output_size_facts(*prepared);
+  auto result      = cudf::strings::execute_replace_with_backrefs(view, prepared, stream, mr);
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*expected, *result);
+  EXPECT_EQ(facts.retained_output_bytes, result->alloc_size());
+}
+
+TEST_F(StringsReplaceRegexTest, PreparedBackrefsRejectsDifferentInput)
+{
+  cudf::test::strings_column_wrapper input({"abc-123", "def-456"});
+  cudf::test::strings_column_wrapper other({"a-much-longer-value-123", "different-456"});
+  auto prog = cudf::strings::regex_program::create("([a-z]+)-(\\d+)");
+
+  auto* prepared =
+    cudf::strings::prepare_replace_with_backrefs(cudf::strings_column_view(input),
+                                                 *prog,
+                                                 "\\2/\\1",
+                                                 cudf::test::get_default_stream(),
+                                                 cudf::get_current_device_resource_ref());
+  EXPECT_THROW(
+    cudf::strings::execute_replace_with_backrefs(cudf::strings_column_view(other),
+                                                 prepared,
+                                                 cudf::test::get_default_stream(),
+                                                 cudf::get_current_device_resource_ref()),
+    cudf::logic_error);
+}
+
+TEST_F(StringsReplaceRegexTest, PreparedBackrefsRejectsDifferentStream)
+{
+  cudf::test::strings_column_wrapper input({"abc-123", "def-456"});
+  auto prog           = cudf::strings::regex_program::create("([a-z]+)-(\\d+)");
+  auto prepare_stream = cudf::test::get_default_stream();
+  auto* prepared =
+    cudf::strings::prepare_replace_with_backrefs(cudf::strings_column_view(input),
+                                                 *prog,
+                                                 "\\2/\\1",
+                                                 prepare_stream,
+                                                 cudf::get_current_device_resource_ref());
+  rmm::cuda_stream other_stream{};
+
+  EXPECT_THROW(
+    cudf::strings::execute_replace_with_backrefs(cudf::strings_column_view(input),
+                                                 prepared,
+                                                 other_stream,
+                                                 cudf::get_current_device_resource_ref()),
+    cudf::logic_error);
+}
+
+TEST_F(StringsReplaceRegexTest, PreparedBackrefsEmptyInputHasNoRetainedState)
+{
+  cudf::test::strings_column_wrapper input;
+  auto prog   = cudf::strings::regex_program::create("(a)");
+  auto stream = cudf::test::get_default_stream();
+  auto* prepared =
+    cudf::strings::prepare_replace_with_backrefs(cudf::strings_column_view(input),
+                                                 *prog,
+                                                 "x\\1",
+                                                 stream,
+                                                 cudf::get_current_device_resource_ref());
+  auto const facts = cudf::strings::get_replace_with_backrefs_prepared_output_size_facts(*prepared);
+
+  EXPECT_EQ(facts.retained_output_bytes, 0);
+  EXPECT_EQ(facts.retained_state_bytes, 0);
+  EXPECT_EQ(facts.peak_execute_workspace_bytes, 0);
+  EXPECT_EQ(facts.execute_reservation_required_bytes, 0);
+
+  auto result = cudf::strings::execute_replace_with_backrefs(
+    cudf::strings_column_view(input), prepared, stream, cudf::get_current_device_resource_ref());
+  EXPECT_EQ(result->size(), 0);
+}
+
+TEST_F(StringsReplaceRegexTest, PreparedBackrefsUsesExplicitMemoryResourcesAndReleasesState)
+{
+  cudf::test::strings_column_wrapper input({"abc-123", "def-456"}, {true, true});
+  auto view       = cudf::strings_column_view(input);
+  auto prog       = cudf::strings::regex_program::create("([a-z]+)-(\\d+)");
+  auto stream     = cudf::test::get_default_stream();
+  auto ambient_mr = rmm::mr::statistics_resource_adaptor{cudf::get_current_device_resource_ref()};
+  auto target_mr  = rmm::mr::statistics_resource_adaptor{cudf::get_current_device_resource_ref()};
+  auto target_mrs = cudf::memory_resources{target_mr, target_mr};
+
+  {
+    cudf::test::scoped_current_device_resource current_scope{ambient_mr};
+    auto* prepared =
+      cudf::strings::prepare_replace_with_backrefs(view, *prog, "\\2/\\1", stream, target_mrs);
+    auto const facts =
+      cudf::strings::get_replace_with_backrefs_prepared_output_size_facts(*prepared);
+
+    EXPECT_EQ(ambient_mr.get_allocations_counter().total, 0);
+    EXPECT_EQ(static_cast<std::size_t>(target_mr.get_bytes_counter().value),
+              facts.retained_state_bytes);
+    EXPECT_GT(facts.execute_reservation_required_bytes, 0);
+
+    target_mr.push_counters();
+    auto result = cudf::strings::execute_replace_with_backrefs(view, prepared, stream, target_mrs);
+    auto const execute_counters = target_mr.pop_counters();
+    EXPECT_LE(static_cast<std::size_t>(execute_counters.first.peak),
+              facts.execute_reservation_required_bytes);
+    EXPECT_EQ(facts.retained_output_bytes, result->alloc_size());
+    EXPECT_EQ(ambient_mr.get_allocations_counter().total, 0);
+  }
+  stream.sync();
+  EXPECT_EQ(target_mr.get_bytes_counter().value, 0);
 }
 
 TEST_F(StringsReplaceRegexTest, MediumReplaceRegex)

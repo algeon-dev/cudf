@@ -11,6 +11,8 @@
 #include <cudf/strings/string_view.cuh>
 #include <cudf/types.hpp>
 
+#include <rmm/resource_ref.hpp>
+
 #include <cuda/stream>
 #include <cuda_runtime.h>
 
@@ -60,6 +62,19 @@ class alignas(16) reprog_device {
    */
   static std::unique_ptr<reprog_device, std::function<void(reprog_device*)>> create(
     reprog const& prog, cuda::stream_ref stream);
+
+  /**
+   * @copydoc create(reprog const&, cuda::stream_ref)
+   *
+   * @param mr Device memory resource used to allocate the program data
+   */
+  static std::unique_ptr<reprog_device, std::function<void(reprog_device*)>> create(
+    reprog const& prog, cuda::stream_ref stream, rmm::device_async_resource_ref mr);
+
+  /**
+   * @brief Returns the device bytes `create` allocated for the program data.
+   */
+  [[nodiscard]] std::size_t allocation_size() const { return _prog_size - sizeof(reprog_device); }
 
   /**
    * @brief Called automatically by the unique_ptr returned from create().
