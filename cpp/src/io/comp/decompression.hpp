@@ -44,6 +44,23 @@ struct decompression_info {
                                                     cuda::stream_ref stream);
 
 /**
+ * @brief Computes `get_decompression_scratch_size` for each element of `infos`.
+ *
+ * The decompressor for each compression type, which depends on environment variables, is
+ * resolved once per call instead of once per element. Elements with no pages report 0 without
+ * resolving their compression type.
+ *
+ * @throws std::invalid_argument if `infos` and `scratch_sizes` differ in length
+ *
+ * @param infos Decompression information, for example one entry per page
+ * @param scratch_sizes Output scratch size for each element of `infos`
+ * @param stream CUDA stream passed to nvCOMP scratch size queries
+ */
+void get_decompression_scratch_sizes(host_span<decompression_info const> infos,
+                                     host_span<size_t> scratch_sizes,
+                                     cuda::stream_ref stream);
+
+/**
  * @brief Returns total scratch space required based on the compressed input data.
  *
  * Might launch a kernel. Should be used only if is_decompression_scratch_size_ex_supported returns
