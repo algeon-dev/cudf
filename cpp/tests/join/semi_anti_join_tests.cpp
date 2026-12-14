@@ -33,7 +33,6 @@
 #include <cuda/iterator>
 #include <cuda/stream>
 
-#include <array>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -362,6 +361,128 @@ TEST_P(SemiAntiJoinTest, AntiJoinWithStructsAndNullsOnOneSide)
   auto expected_indices_col = column_wrapper<cudf::size_type>{1};
   auto expected             = cudf::gather(left, expected_indices_col);
   CUDF_TEST_EXPECT_TABLES_EQUIVALENT(*expected, *result);
+}
+
+TEST_P(SemiAntiJoinTest, SlicedAndNestedKeysNullsNotEqual)
+{
+  using cudf::test::iterators::null_at;
+  using cudf::test::iterators::nulls_at;
+  auto const implementation = GetParam();
+  auto constexpr null{0};
+
+  // Joins on column 0 and compares column 1, the ids of the left rows that are kept
+  auto const check = [&](cudf::table_view const& left,
+                         cudf::table_view const& right,
+                         column_wrapper<int32_t> const& semi_ids,
+                         column_wrapper<int32_t> const& anti_ids) {
+    auto const semi =
+      left_semi_join(left, right, {0}, {0}, cudf::null_equality::UNEQUAL, implementation);
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(cudf::table_view{{semi_ids}},
+                                       *cudf::sort(semi->select({1})));
+    auto const anti =
+      left_anti_join(left, right, {0}, {0}, cudf::null_equality::UNEQUAL, implementation);
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(cudf::table_view{{anti_ids}},
+                                       *cudf::sort(anti->select({1})));
+  };
+
+  // Rows [1, 5) are joined: left keys {0, 1, null, 3} and right keys {null, 0, 3, null}
+  auto const left_keys  = [] { return column_wrapper<int32_t>{{9, 0, 1, null, 3}, null_at(3)}; };
+  auto const right_keys = [] {
+    return column_wrapper<int32_t>{{9, null, 0, 3, null}, nulls_at({1, 4})};
+  };
+  auto const sliced = [](cudf::table_view const& input) {
+    return cudf::slice(input, {1, 5}).front();
+  };
+  column_wrapper<int32_t> ids{0, 1, 2, 3, 4};
+
+  {
+    auto left  = left_keys();
+    auto right = right_keys();
+    check(sliced(cudf::table_view{{left, ids}}), sliced(cudf::table_view{{right}}), {1, 4}, {2, 3});
+  }
+
+  // The only nulls are in the struct field
+  {
+    auto left_field  = left_keys();
+    auto right_field = right_keys();
+    cudf::test::structs_column_wrapper left{{left_field}};
+    cudf::test::structs_column_wrapper right{{right_field}};
+    check(sliced(cudf::table_view{{left, ids}}), sliced(cudf::table_view{{right}}), {1, 4}, {2, 3});
+  }
+
+  // The only nulls are in the list elements
+  {
+    cudf::test::lists_column_wrapper<int32_t> left{{{1, null}, null_at(1)}, {}, {3}};
+    cudf::test::lists_column_wrapper<int32_t> right{{{1, null}, null_at(1)}, {}, {3}};
+    column_wrapper<int32_t> list_ids{0, 1, 2};
+    check(cudf::table_view{{left, list_ids}}, cudf::table_view{{right}}, {1, 2}, {0});
+  }
+}
+
+TEST_P(SemiAntiJoinTest, ListKeysWithNullsOnlyInElements)
+{
+  using cudf::test::iterators::null_at;
+  auto const implementation = GetParam();
+  auto constexpr null{0};
+
+  // Joins on column 0 and compares column 1, the ids of the left rows that are kept
+  auto const check = [&](cudf::table_view const& left,
+                         cudf::table_view const& right,
+                         cudf::null_equality compare_nulls,
+                         column_wrapper<int32_t> const& semi_ids,
+                         column_wrapper<int32_t> const& anti_ids) {
+    auto const semi = left_semi_join(left, right, {0}, {0}, compare_nulls, implementation);
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(cudf::table_view{{semi_ids}},
+                                       *cudf::sort(semi->select({1})));
+    auto const anti = left_anti_join(left, right, {0}, {0}, compare_nulls, implementation);
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(cudf::table_view{{anti_ids}},
+                                       *cudf::sort(anti->select({1})));
+  };
+
+  // Neither list column is nullable and both have a different number of elements than rows, so
+  // every null sits in a child that does not line up with the rows.
+  auto const left_lists = [] {
+    return cudf::test::lists_column_wrapper<int32_t>{{{1, null}, null_at(1)}, {2, 3}, {}, {4, 5}};
+  };
+  auto const right_lists = [] {
+    return cudf::test::lists_column_wrapper<int32_t>{{{1, null}, null_at(1)}, {2, 3}, {9}};
+  };
+  column_wrapper<int32_t> ids{0, 1, 2, 3};
+
+  {
+    auto left  = left_lists();
+    auto right = right_lists();
+    check(cudf::table_view{{left, ids}},
+          cudf::table_view{{right}},
+          cudf::null_equality::EQUAL,
+          {0, 1},
+          {2, 3});
+    check(cudf::table_view{{left, ids}},
+          cudf::table_view{{right}},
+          cudf::null_equality::UNEQUAL,
+          {1},
+          {0, 2, 3});
+  }
+
+  // The same lists as a struct field next to a non-nullable integer field
+  {
+    column_wrapper<int32_t> left_ints{10, 20, 30, 40};
+    column_wrapper<int32_t> right_ints{10, 20, 30};
+    auto left_field  = left_lists();
+    auto right_field = right_lists();
+    cudf::test::structs_column_wrapper left{{left_ints, left_field}};
+    cudf::test::structs_column_wrapper right{{right_ints, right_field}};
+    check(cudf::table_view{{left, ids}},
+          cudf::table_view{{right}},
+          cudf::null_equality::EQUAL,
+          {0, 1},
+          {2, 3});
+    check(cudf::table_view{{left, ids}},
+          cudf::table_view{{right}},
+          cudf::null_equality::UNEQUAL,
+          {1},
+          {0, 2, 3});
+  }
 }
 
 TEST_P(SemiAntiJoinTest, AntiJoinEmptyTables)
@@ -695,18 +816,7 @@ std::unique_ptr<cudf::column> make_dirty_null_string_column()
     std::move(children));
 }
 
-// v26.12.00 make_filtered_join_row_bitmask dereferences an empty vector when null_equality is
-// UNEQUAL and the only nulls sit in a list child whose size differs from its parent, so such
-// inputs are checked with null_equality::EQUAL only.
-constexpr auto all_null_equalities =
-  std::array{cudf::null_equality::EQUAL, cudf::null_equality::UNEQUAL};
-constexpr auto equal_nulls_only = std::array{cudf::null_equality::EQUAL};
-
-template <std::size_t N = 2>
-void expect_exact_pre_build_reservation(
-  cudf::table_view const& right,
-  double load_factor,
-  std::array<cudf::null_equality, N> const& null_equalities = all_null_equalities)
+void expect_exact_pre_build_reservation(cudf::table_view const& right, double load_factor)
 {
   SCOPED_TRACE("rows=" + std::to_string(right.num_rows()) +
                " load_factor=" + std::to_string(load_factor));
@@ -714,7 +824,7 @@ void expect_exact_pre_build_reservation(
   auto const predicted = cudf::filtered_join::pre_build_reservation_size(
     right, load_factor, stream, cudf::get_current_device_resource_ref());
 
-  for (auto const compare_nulls : null_equalities) {
+  for (auto const compare_nulls : {cudf::null_equality::EQUAL, cudf::null_equality::UNEQUAL}) {
     auto build_mr = rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
     {
       cudf::filtered_join obj(right, compare_nulls, load_factor, stream, build_mr);
@@ -992,8 +1102,7 @@ TEST_F(FilteredJoinPreBuildReservationTest, MatchesRetainedStateForNestedInputs)
     assemble_list_column(column_wrapper<int32_t>{0, 1, 3}.release(),
                          strcol_wrapper{{"a", "bb", "ccc"}, {true, false, true}}.release(),
                          2);
-  expect_exact_pre_build_reservation(
-    cudf::table_view{{string_lists->view()}}, 0.5, equal_nulls_only);
+  expect_exact_pre_build_reservation(cudf::table_view{{string_lists->view()}}, 0.5);
 
   // Nested structs push null masks down two levels.
   {
@@ -1064,8 +1173,7 @@ TEST_F(FilteredJoinPreBuildReservationTest, MatchesRetainedStateWithNonEmptyNull
     members.push_back(make_dirty_null_string_column());
     auto dirty_string_struct_lists = assemble_list_column(
       column_wrapper<int32_t>{0, 2, 3}.release(), assemble_struct_column(std::move(members), 3), 2);
-    expect_exact_pre_build_reservation(
-      cudf::table_view{{dirty_string_struct_lists->view()}}, 0.5, equal_nulls_only);
+    expect_exact_pre_build_reservation(cudf::table_view{{dirty_string_struct_lists->view()}}, 0.5);
   }
 
   // list<struct<list<int>>> with a dirty null outer row: the gathered leaf keeps its mask because
