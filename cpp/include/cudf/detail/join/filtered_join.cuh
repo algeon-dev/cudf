@@ -21,12 +21,14 @@
 #include <cuco/pair.cuh>
 #include <cuco/probing_scheme.cuh>
 #include <cuco/types.cuh>
+#include <cuda/buffer>
 #include <cuda/stream>
 
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 
 namespace cudf::detail::row::equality {
 struct preprocessed_table;
@@ -37,6 +39,35 @@ namespace detail {
 
 using cudf::detail::row::lhs_index_type;
 using cudf::detail::row::rhs_index_type;
+
+/**
+ * @brief Retained result of probing a filtered join with a left table.
+ *
+ * Holds the per-left-row membership map of one probe and the exact number of rows it selects, so
+ * the gather map can be allocated at its final size without probing again. When no probe was
+ * needed (an empty left or right table) no map is held and the selected rows are the first
+ * `output_size` left rows.
+ */
+class filtered_join_probe_state {
+ public:
+  filtered_join_probe_state(join_kind kind,
+                            size_type left_rows,
+                            size_type output_size,
+                            std::optional<cuda::device_buffer<bool>> contains_map);
+
+  /// Returns the exact number of left rows the probe selects.
+  [[nodiscard]] size_type output_size() const noexcept { return _output_size; }
+
+  /// Returns the selected left-row indices in ascending order, allocated at `output_size()` rows.
+  [[nodiscard]] std::unique_ptr<rmm::device_uvector<size_type>> materialize_indices(
+    cuda::stream_ref stream, cudf::memory_resources mr) const;
+
+ private:
+  join_kind _kind;
+  size_type _left_rows;
+  size_type _output_size;
+  std::optional<cuda::device_buffer<bool>> _contains_map;
+};
 
 /**
  * @brief Implementation of filtered join using set hash tables.
@@ -153,11 +184,50 @@ class filtered_join {
                                                                   cuda::stream_ref stream,
                                                                   cudf::memory_resources mr);
 
+  /**
+   * @brief Probes the hash table once and retains the left-semi membership result
+   *
+   * The membership map is allocated from the output resource of `mr`.
+   */
+  std::unique_ptr<filtered_join_probe_state> begin_left_semi_probe(cudf::table_view const& left,
+                                                                   cuda::stream_ref stream,
+                                                                   cudf::memory_resources mr);
+
+  /**
+   * @brief Probes the hash table once and retains the left-anti membership result
+   *
+   * The membership map is allocated from the output resource of `mr`.
+   */
+  std::unique_ptr<filtered_join_probe_state> begin_left_anti_probe(cudf::table_view const& left,
+                                                                   cuda::stream_ref stream,
+                                                                   cudf::memory_resources mr);
+
+  /**
+   * @brief Returns the exact device bytes the constructor retains through its `mr`
+   *
+   * The result covers the bucket storage, including the slots that align its start, and the
+   * preprocessed right table.
+   */
+  static std::size_t retained_reservation_size(cudf::table_view const& right,
+                                               double load_factor,
+                                               cuda::stream_ref stream);
+
  private:
   std::unique_ptr<rmm::device_uvector<cudf::size_type>> semi_anti_join(cudf::table_view const& left,
                                                                        join_kind kind,
                                                                        cuda::stream_ref stream,
                                                                        cudf::memory_resources mr);
+
+  std::unique_ptr<filtered_join_probe_state> semi_anti_probe(cudf::table_view const& left,
+                                                             join_kind kind,
+                                                             cuda::stream_ref stream,
+                                                             cudf::memory_resources mr);
+
+  // Returns, for every left row, whether the hash table holds a matching right row. The map is
+  // allocated from `contains_map_mr`; all other allocations are temporary.
+  cuda::device_buffer<bool> query_contains_map(cudf::table_view const& left,
+                                               cuda::stream_ref stream,
+                                               rmm::device_async_resource_ref contains_map_mr);
 
   // Queries the hash table for every left row and writes the matches to contains_map.
   template <int32_t CGSize, typename Iterator, typename Ref>
@@ -203,6 +273,9 @@ class filtered_join {
   using nested_probing_scheme = cuco::linear_probing<4, hash_extract_fn>;
 
   row_operator_mode const _right_mode;
+  // `_bucket_storage` and `_preprocessed_right` allocate their retained storage through references
+  // to this resource, so it is declared before, and destroyed after, both of them.
+  cuda::mr::any_resource<cuda::mr::device_accessible> _mr;
   storage_type _bucket_storage;  ///< Storage for hash table buckets
 
   // Empty sentinel key used to mark empty slots in the hash table
