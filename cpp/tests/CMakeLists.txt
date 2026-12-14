@@ -478,6 +478,9 @@ ConfigureTest(
   utilities_tests/type_list_tests.cpp
 )
 
+# The fork-stream provider is process-wide and cannot be removed once installed.
+ConfigureTest(STREAM_PROVIDER_TEST utilities_tests/stream_provider_tests.cpp)
+
 # ##################################################################################################
 # * span tests -------------------------------------------------------------------------------
 

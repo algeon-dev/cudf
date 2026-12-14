@@ -15,6 +15,7 @@
 #include <cuda/stream>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <iostream>
 #include <mutex>
@@ -331,10 +332,28 @@ cuda_stream_pool& current_cuda_stream_pool()
   return current_thread_resources().pool_for(get_current_cuda_device());
 }
 
+namespace {
+
+std::atomic<stream_provider_fn> installed_stream_provider{nullptr};
+
+}  // namespace
+
+void install_stream_provider(stream_provider_fn provider)
+{
+  CUDF_EXPECTS(provider != nullptr, "stream provider must not be null");
+  auto expected = stream_provider_fn{nullptr};
+  if (installed_stream_provider.compare_exchange_strong(expected, provider)) { return; }
+  CUDF_EXPECTS(expected == provider, "a different fork-stream provider is already installed");
+}
+
 std::vector<cuda::stream_ref> fork_streams(cuda::stream_ref stream, std::size_t count)
 {
-  auto const streams = current_cuda_stream_pool().get_streams(count);
-  auto const event   = event_for_thread();
+  auto const provider = installed_stream_provider.load();
+  auto const streams =
+    provider != nullptr ? provider(stream, count) : current_cuda_stream_pool().get_streams(count);
+  CUDF_EXPECTS(streams.size() == count,
+               "fork-stream provider returned the wrong number of streams");
+  auto const event = event_for_thread();
   CUDF_CUDA_TRY(cudaEventRecord(event, stream.get()));
   std::ranges::for_each(
     streams, [&](auto& strm) { CUDF_CUDA_TRY(cudaStreamWaitEvent(strm.get(), event, 0)); });

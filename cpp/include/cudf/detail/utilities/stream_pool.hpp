@@ -96,10 +96,33 @@ global_cuda_stream_pool()
 }
 
 /**
+ * @brief Provider that supplies the streams `fork_streams` hands out in place of the calling
+ * thread's pool.
+ *
+ * The provider receives the stream being forked and the requested count, and must return exactly
+ * `count` streams. It may repeat streams when it holds fewer than `count`. It is called on the
+ * thread that calls `fork_streams` and may throw to reject the fork.
+ */
+using stream_provider_fn = std::vector<cuda::stream_ref> (*)(cuda::stream_ref, std::size_t);
+
+/**
+ * @brief Install the process-wide fork-stream provider.
+ *
+ * Installing the same function again is a no-op. A provider cannot be replaced or removed once
+ * installed, because `fork_streams` may be running on another thread.
+ *
+ * @throw cudf::logic_error if `provider` is null or a different provider is already installed
+ *
+ * @param provider Function `fork_streams` calls to obtain streams
+ */
+void install_stream_provider(stream_provider_fn provider);
+
+/**
  * @brief Acquire a vector of `cuda::stream_ref` objects and synchronize them to an event on
  * another stream.
  *
- * By default the calling thread's stream pool is used to obtain the streams, so streams are not
+ * When a provider has been installed with `install_stream_provider`, the streams come from it.
+ * Otherwise the calling thread's stream pool is used to obtain the streams, so streams are not
  * shared with concurrently forking threads. The only other implementation at present is a debugging
  * version that always returns the stream returned by `cudf::get_default_stream()`. To use this
  * debugging version, set the environment variable `LIBCUDF_USE_DEBUG_STREAM_POOL`.
@@ -120,6 +143,8 @@ global_cuda_stream_pool()
  * @endcode
  *
  * @param stream Stream that the returned streams will wait on.
+ * @throw cudf::logic_error if an installed provider returns a number of streams other than `count`
+ *
  * @param count The number of `cuda::stream_ref` objects to return.
  * @return Vector containing `count` stream references.
  */
