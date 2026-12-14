@@ -17,6 +17,7 @@
 
 #include <cuda/stream>
 
+#include <memory>
 #include <optional>
 #include <utility>
 
@@ -31,6 +32,74 @@ namespace CUDF_EXPORT cudf {
  * @addtogroup column_join
  * @{
  */
+
+namespace detail {
+class conditional_full_join_size_data;
+}  // namespace detail
+
+/**
+ * @brief Retained exact output-size data for a conditional full join.
+ *
+ * This object owns the device-side state needed to report the exact full-join
+ * output row count and later materialize exact-sized left and right gather maps
+ * without recomputing the output size.
+ *
+ * The original input column buffers and predicate inputs used to create this
+ * object must remain alive and unmodified until the retained state is
+ * destroyed: materialization re-evaluates the predicate over the borrowed
+ * buffers and emits rows at offsets computed from the retained size data.
+ */
+class conditional_full_join_size_data {
+ public:
+  conditional_full_join_size_data() = delete;
+  ~conditional_full_join_size_data();
+  conditional_full_join_size_data(conditional_full_join_size_data const&)            = delete;
+  conditional_full_join_size_data(conditional_full_join_size_data&&)                 = delete;
+  conditional_full_join_size_data& operator=(conditional_full_join_size_data const&) = delete;
+  conditional_full_join_size_data& operator=(conditional_full_join_size_data&&)      = delete;
+
+  /**
+   * @brief Returns the exact number of rows produced by the conditional full join.
+   *
+   * @return The exact output row count
+   */
+  [[nodiscard]] std::size_t output_size() const;
+
+  /**
+   * @brief Materializes exact-sized left and right gather maps from retained state.
+   *
+   * The retained state owns stream-ordered device allocations created by
+   * `conditional_full_join_size`, so this method must be called on the stream
+   * used to create the retained state.
+   *
+   * @throw cudf::logic_error if `stream` differs from the stream passed to
+   * `conditional_full_join_size`
+   *
+   * @param stream CUDA stream used for device memory operations and kernel launches;
+   * must equal the stream passed to `conditional_full_join_size`
+   * @param mr Device memory resources used to allocate the returned gather maps and
+   * materialization temporaries
+   *
+   * @return A pair of vectors [`left_indices`, `right_indices`] with exactly
+   * `output_size()` rows each.
+   */
+  [[nodiscard]] std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
+                          std::unique_ptr<rmm::device_uvector<size_type>>>
+  materialize_indices(cuda::stream_ref stream, cudf::memory_resources mr) const;
+
+ private:
+  explicit conditional_full_join_size_data(
+    std::unique_ptr<cudf::detail::conditional_full_join_size_data> impl);
+
+  std::unique_ptr<cudf::detail::conditional_full_join_size_data> _impl;
+
+  friend std::unique_ptr<conditional_full_join_size_data> conditional_full_join_size(
+    table_view const& left,
+    table_view const& right,
+    ast::expression const& binary_predicate,
+    cuda::stream_ref stream,
+    cudf::memory_resources mr);
+};
 
 /**
  * @brief Returns a pair of row index vectors corresponding to all pairs
@@ -167,6 +236,40 @@ conditional_full_join(table_view const& left,
                       ast::expression const& binary_predicate,
                       cuda::stream_ref stream   = cudf::get_default_stream(),
                       cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
+ * @brief Computes and retains exact output-size data for a conditional full join.
+ *
+ * The returned object owns device-side conditional full join size state. It
+ * reports the exact output size and later materializes exact-sized left and
+ * right gather maps on the same stream.
+ *
+ * The retained per-row counts, matched-right flags, device table views and
+ * parsed predicate are allocated from `mr.get_output_mr()`; scratch used only
+ * while sizing comes from `mr.get_temporary_mr()`. When either input is empty
+ * no device state is retained.
+ *
+ * The original input column buffers and predicate inputs used to create this
+ * object must remain alive and unmodified until the retained state is
+ * destroyed.
+ *
+ * @throw cudf::data_type_error if the binary predicate outputs a non-boolean result.
+ * @throw std::overflow_error if the exact output size exceeds `cudf::size_type`.
+ *
+ * @param left The left table
+ * @param right The right table
+ * @param binary_predicate The condition on which to join
+ * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Device memory resources used for retained state and sizing temporaries
+ *
+ * @return Retained conditional full join size data.
+ */
+std::unique_ptr<conditional_full_join_size_data> conditional_full_join_size(
+  table_view const& left,
+  table_view const& right,
+  ast::expression const& binary_predicate,
+  cuda::stream_ref stream,
+  cudf::memory_resources mr);
 
 /**
  * @brief Returns an index vector corresponding to all rows in the left table
