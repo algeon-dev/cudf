@@ -6,6 +6,7 @@
 #include "lists/utilities.hpp"
 
 #include <cudf/column/column.hpp>
+#include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/concatenate.hpp>
 #include <cudf/detail/copy.hpp>
@@ -18,16 +19,28 @@
 #include <cudf/detail/utilities/cuda.hpp>
 #include <cudf/detail/utilities/linked_column.hpp>
 #include <cudf/lists/lists_column_view.hpp>
+#include <cudf/null_mask.hpp>
+#include <cudf/strings/strings_column_view.hpp>
+#include <cudf/strings/utilities.hpp>
 #include <cudf/table/table_view.hpp>
+#include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/type_checks.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <cuda/buffer>
 #include <cuda/iterator>
+#include <cuda_runtime_api.h>
 
+#include <algorithm>
+#include <array>
+#include <climits>
+#include <cstdint>
 #include <functional>
+#include <limits>
+#include <numeric>
 #include <stdexcept>
+#include <vector>
 
 namespace cudf {
 namespace detail {
@@ -850,6 +863,457 @@ two_table_comparator::two_table_comparator(table_view const& left,
 }  // namespace lexicographic
 
 namespace equality {
+
+namespace {
+
+// Bounds the host staging arrays used to read device metadata while sizing preprocessing.
+constexpr std::size_t reservation_scan_chunk_rows = 4096;
+
+std::size_t reservation_checked_add(std::size_t lhs, std::size_t rhs)
+{
+  CUDF_EXPECTS(lhs <= std::numeric_limits<std::size_t>::max() - rhs,
+               "row operator preprocessing reservation size overflow",
+               std::overflow_error);
+  return lhs + rhs;
+}
+
+std::size_t reservation_checked_mul(std::size_t lhs, std::size_t rhs)
+{
+  CUDF_EXPECTS(rhs == 0 || lhs <= std::numeric_limits<std::size_t>::max() / rhs,
+               "row operator preprocessing reservation size overflow",
+               std::overflow_error);
+  return lhs * rhs;
+}
+
+// Which null count `has_nonempty_nulls` observes on a view produced by null push-down. STORED is
+// the input view's own count, EXACT is the count computed by ANDing masks, and FORCE_CLEAN is a
+// non-nullable child that adopted its parent's mask with a zero null count.
+enum class simulated_null_count { STORED, EXACT, FORCE_CLEAN };
+
+// A column as null push-down presents it: the original storage plus every mask ANDed into its
+// validity. Masks use absolute bit addressing, so row i reads bit `offset + i`.
+struct simulated_column {
+  column_view storage;
+  std::vector<bitmask_type const*> validity_masks;
+  simulated_null_count null_count_rule;
+  size_type offset;
+  size_type size;
+  std::vector<simulated_column> children;  // STRUCT only: pushed or raw children
+};
+
+bool simulated_dirty_gate(simulated_column const& node)
+{
+  if (node.validity_masks.empty() || node.null_count_rule == simulated_null_count::FORCE_CLEAN ||
+      node.storage.num_children() == 0) {
+    return false;
+  }
+  return node.null_count_rule == simulated_null_count::EXACT || node.storage.null_count() > 0;
+}
+
+// Reads rows [row_begin, row_end) of a string or list column in bounded chunks and calls
+// `fn(valid, offset_begin, offset_end)` per row. Only device-to-host copies are issued.
+template <typename Offset, typename RowFn>
+void scan_variable_width_rows(column_view const& offsets_child,
+                              std::vector<bitmask_type const*> const& masks,
+                              std::size_t row_begin,
+                              std::size_t row_end,
+                              cuda::stream_ref stream,
+                              RowFn&& fn)
+{
+  auto const* const offsets    = offsets_child.head<Offset>();
+  constexpr auto bits_per_word = sizeof(bitmask_type) * CHAR_BIT;
+  std::array<Offset, reservation_scan_chunk_rows + 1> host_offsets{};
+  std::array<bitmask_type, reservation_scan_chunk_rows / bits_per_word + 2> host_words{};
+  std::array<bitmask_type, reservation_scan_chunk_rows / bits_per_word + 2> mask_words{};
+
+  for (auto begin = row_begin; begin < row_end;) {
+    auto const rows       = std::min(reservation_scan_chunk_rows, row_end - begin);
+    auto const first_word = begin / bits_per_word;
+    auto const word_count = (begin + rows - 1) / bits_per_word - first_word + 1;
+    CUDF_CUDA_TRY(cudaMemcpyAsync(host_offsets.data(),
+                                  offsets + begin,
+                                  (rows + 1) * sizeof(Offset),
+                                  cudaMemcpyDeviceToHost,
+                                  stream.get()));
+    bool first_mask = true;
+    for (auto const* mask : masks) {
+      CUDF_CUDA_TRY(cudaMemcpyAsync(mask_words.data(),
+                                    mask + first_word,
+                                    word_count * sizeof(bitmask_type),
+                                    cudaMemcpyDeviceToHost,
+                                    stream.get()));
+      stream.sync();
+      for (std::size_t word = 0; word < word_count; ++word) {
+        host_words[word] = first_mask ? mask_words[word] : (host_words[word] & mask_words[word]);
+      }
+      first_mask = false;
+    }
+    stream.sync();
+    for (std::size_t row = 0; row < rows; ++row) {
+      auto const valid =
+        masks.empty() ||
+        cudf::bit_is_set(host_words.data(),
+                         static_cast<size_type>(begin + row - first_word * bits_per_word));
+      auto const offset_begin = static_cast<int64_t>(host_offsets[row]);
+      auto const offset_end   = static_cast<int64_t>(host_offsets[row + 1]);
+      CUDF_EXPECTS(offset_begin >= 0 && offset_end >= offset_begin,
+                   "invalid offsets while sizing row operator preprocessing",
+                   std::invalid_argument);
+      fn(valid, offset_begin, offset_end);
+    }
+    begin += rows;
+  }
+}
+
+template <typename RowFn>
+void scan_node_rows(simulated_column const& node,
+                    std::size_t local_begin,
+                    std::size_t local_end,
+                    cuda::stream_ref stream,
+                    RowFn&& fn)
+{
+  auto const type          = node.storage.type().id();
+  auto const offsets_child = type == type_id::STRING ? strings_column_view{node.storage}.offsets()
+                                                     : lists_column_view{node.storage}.offsets();
+  auto const abs_begin     = static_cast<std::size_t>(node.offset) + local_begin;
+  auto const abs_end       = static_cast<std::size_t>(node.offset) + local_end;
+  if (type == type_id::STRING && offsets_child.type().id() == type_id::INT64) {
+    scan_variable_width_rows<int64_t>(
+      offsets_child, node.validity_masks, abs_begin, abs_end, stream, fn);
+  } else {
+    CUDF_EXPECTS(offsets_child.type().id() == type_id::INT32,
+                 "string/list offsets must use INT32 or INT64",
+                 cudf::data_type_error);
+    scan_variable_width_rows<int32_t>(
+      offsets_child, node.validity_masks, abs_begin, abs_end, stream, fn);
+  }
+}
+
+// Returns true if `mask` has an unset bit in [bit_begin, bit_end), reading in bounded chunks.
+bool mask_has_unset_bits(bitmask_type const* mask,
+                         std::size_t bit_begin,
+                         std::size_t bit_end,
+                         cuda::stream_ref stream)
+{
+  if (mask == nullptr || bit_begin >= bit_end) { return false; }
+  constexpr auto bits_per_word = sizeof(bitmask_type) * CHAR_BIT;
+  std::array<bitmask_type, reservation_scan_chunk_rows / bits_per_word + 2> host_words{};
+  for (auto begin = bit_begin; begin < bit_end;) {
+    auto const bits       = std::min(reservation_scan_chunk_rows, bit_end - begin);
+    auto const first_word = begin / bits_per_word;
+    auto const word_count = (begin + bits - 1) / bits_per_word - first_word + 1;
+    CUDF_CUDA_TRY(cudaMemcpyAsync(host_words.data(),
+                                  mask + first_word,
+                                  word_count * sizeof(bitmask_type),
+                                  cudaMemcpyDeviceToHost,
+                                  stream.get()));
+    stream.sync();
+    for (std::size_t bit = 0; bit < bits; ++bit) {
+      if (!cudf::bit_is_set(host_words.data(),
+                            static_cast<size_type>(begin + bit - first_word * bits_per_word))) {
+        return true;
+      }
+    }
+    begin += bits;
+  }
+  return false;
+}
+
+template <typename Offset>
+Offset read_offset_value(column_view const& offsets_child,
+                         std::size_t position,
+                         cuda::stream_ref stream)
+{
+  Offset value{};
+  CUDF_CUDA_TRY(cudaMemcpyAsync(&value,
+                                offsets_child.head<Offset>() + position,
+                                sizeof(Offset),
+                                cudaMemcpyDeviceToHost,
+                                stream.get()));
+  stream.sync();
+  return value;
+}
+
+// A column that null push-down leaves untouched (it does not descend into lists): the raw view
+// with its own stored null metadata.
+simulated_column unpushed_child(column_view const& child)
+{
+  auto masks = std::vector<bitmask_type const*>{};
+  if (child.nullable()) { masks.push_back(child.null_mask()); }
+  auto node = simulated_column{
+    child, std::move(masks), simulated_null_count::STORED, child.offset(), child.size(), {}};
+  if (child.type().id() == type_id::STRUCT) {
+    for (auto it = child.child_begin(); it != child.child_end(); ++it) {
+      node.children.push_back(unpushed_child(*it));
+    }
+  }
+  return node;
+}
+
+simulated_column list_element_child(simulated_column const& list_node)
+{
+  return unpushed_child(list_node.storage.child(lists_column_view::child_column_index));
+}
+
+// Mirrors cudf::detail::has_nonempty_nulls on the null-pushed view hierarchy.
+bool simulated_has_nonempty_nulls(simulated_column const& node, cuda::stream_ref stream)
+{
+  auto const type = node.storage.type().id();
+  if (type != type_id::STRING && type != type_id::LIST && type != type_id::STRUCT) { return false; }
+  if (type == type_id::STRING || type == type_id::LIST) {
+    if (simulated_dirty_gate(node)) {
+      auto dirty = false;
+      scan_node_rows(node,
+                     0,
+                     static_cast<std::size_t>(node.size),
+                     stream,
+                     [&dirty](bool valid, int64_t offset_begin, int64_t offset_end) {
+                       dirty = dirty || (!valid && offset_end > offset_begin);
+                     });
+      if (dirty) { return true; }
+    }
+    if (type == type_id::LIST) {
+      return simulated_has_nonempty_nulls(list_element_child(node), stream);
+    }
+    return false;
+  }
+  return std::any_of(node.children.begin(), node.children.end(), [stream](auto const& child) {
+    return simulated_has_nonempty_nulls(child, stream);
+  });
+}
+
+// Mirrors structs::detail::push_down_nulls_no_sanitize and adds the bytes of every ANDed mask it
+// allocates to `mask_bytes`.
+simulated_column simulate_pushed_column(column_view const& col,
+                                        std::vector<bitmask_type const*> ancestor_masks,
+                                        size_type offset,
+                                        size_type size,
+                                        std::size_t& mask_bytes)
+{
+  auto masks = std::move(ancestor_masks);
+  if (col.nullable()) { masks.push_back(col.null_mask()); }
+  auto node =
+    simulated_column{col, std::move(masks), simulated_null_count::EXACT, offset, size, {}};
+  if (col.type().id() != type_id::STRUCT) { return node; }
+
+  for (auto child_it = col.child_begin(); child_it != col.child_end(); ++child_it) {
+    auto const& child = *child_it;
+    // A pushed child shares the struct's offset and size. A nullable child of a nullable struct
+    // receives a new ANDed mask that covers bits [0, offset + size).
+    if (!node.validity_masks.empty() && child.nullable()) {
+      mask_bytes =
+        reservation_checked_add(mask_bytes, cudf::bitmask_allocation_size_bytes(offset + size));
+    }
+    if (child.type().id() == type_id::STRUCT) {
+      node.children.push_back(
+        simulate_pushed_column(child, node.validity_masks, offset, size, mask_bytes));
+    } else {
+      auto child_masks = node.validity_masks;
+      if (child.nullable()) { child_masks.push_back(child.null_mask()); }
+      auto const child_rule = node.validity_masks.empty() || child.nullable()
+                                ? simulated_null_count::EXACT
+                                : simulated_null_count::FORCE_CLEAN;
+      node.children.push_back(
+        simulated_column{child, std::move(child_masks), child_rule, offset, size, {}});
+    }
+  }
+  return node;
+}
+
+// Accumulates the footprint of the identity gather in cudf::detail::purge_nonempty_nulls. `rows`
+// counts gathered rows and `payload` counts gathered string bytes. A list element child
+// accumulates over the maximal runs of elements selected by valid parent rows.
+struct purge_accumulator {
+  simulated_column node;
+  std::int64_t rows    = 0;
+  std::int64_t payload = 0;
+  bool mask_retained   = false;
+  // Local row range backing this node. For a list element child it is the element span that the
+  // list gather inspects to decide whether the child keeps a null mask.
+  std::size_t full_begin = 0;
+  std::size_t full_end   = 0;
+  std::vector<purge_accumulator> children;  // STRUCT: one per child; LIST: the element child
+};
+
+void accumulate_purged_rows(purge_accumulator& acc,
+                            std::size_t local_begin,
+                            std::size_t local_end,
+                            cuda::stream_ref stream);
+
+purge_accumulator make_purge_accumulator(simulated_column node,
+                                         std::size_t full_begin,
+                                         std::size_t full_end)
+{
+  auto acc          = purge_accumulator{std::move(node)};
+  acc.full_begin    = full_begin;
+  acc.full_end      = full_end;
+  acc.mask_retained = !acc.node.validity_masks.empty();
+  if (acc.node.storage.type().id() == type_id::STRUCT) {
+    for (auto& child : acc.node.children) {
+      acc.children.push_back(make_purge_accumulator(child, full_begin, full_end));
+    }
+  }
+  return acc;
+}
+
+// A list gather keeps the element child's null mask only when the child has nulls within the
+// parent's full element span, so the gate is evaluated over that span rather than over the
+// elements of valid rows.
+purge_accumulator make_list_element_accumulator(purge_accumulator const& list_acc,
+                                                cuda::stream_ref stream)
+{
+  auto const& parent       = list_acc.node;
+  auto const offsets_child = lists_column_view{parent.storage}.offsets();
+  auto const base          = static_cast<std::size_t>(parent.offset);
+  auto const span_begin    = static_cast<std::size_t>(
+    read_offset_value<int32_t>(offsets_child, base + list_acc.full_begin, stream));
+  auto const span_end = static_cast<std::size_t>(
+    read_offset_value<int32_t>(offsets_child, base + list_acc.full_end, stream));
+  auto acc          = make_purge_accumulator(list_element_child(parent), span_begin, span_end);
+  acc.mask_retained = std::any_of(
+    acc.node.validity_masks.begin(), acc.node.validity_masks.end(), [&](bitmask_type const* mask) {
+      return mask_has_unset_bits(mask,
+                                 static_cast<std::size_t>(acc.node.offset) + span_begin,
+                                 static_cast<std::size_t>(acc.node.offset) + span_end,
+                                 stream);
+    });
+  return acc;
+}
+
+void accumulate_purged_rows(purge_accumulator& acc,
+                            std::size_t local_begin,
+                            std::size_t local_end,
+                            cuda::stream_ref stream)
+{
+  if (local_begin >= local_end) { return; }
+  auto const type = acc.node.storage.type().id();
+  acc.rows += static_cast<std::int64_t>(local_end - local_begin);
+  if (type == type_id::STRUCT) {
+    for (auto& child : acc.children) {
+      accumulate_purged_rows(child, local_begin, local_end, stream);
+    }
+    return;
+  }
+  // A string column without children holds only null rows with empty payloads.
+  if ((type != type_id::STRING && type != type_id::LIST) || acc.node.storage.num_children() == 0) {
+    return;
+  }
+
+  auto run_open         = false;
+  std::size_t run_begin = 0;
+  std::size_t run_end   = 0;
+  auto const flush_run  = [&] {
+    if (!run_open) { return; }
+    if (acc.children.empty()) {
+      acc.children.push_back(make_list_element_accumulator(acc, stream));
+    }
+    accumulate_purged_rows(acc.children.front(), run_begin, run_end, stream);
+    run_open = false;
+  };
+  scan_node_rows(acc.node,
+                 local_begin,
+                 local_end,
+                 stream,
+                 [&](bool valid, int64_t offset_begin, int64_t offset_end) {
+                   if (valid) {
+                     acc.payload += offset_end - offset_begin;
+                     if (type == type_id::LIST) {
+                       if (run_open && static_cast<std::size_t>(offset_begin) == run_end) {
+                         run_end = static_cast<std::size_t>(offset_end);
+                       } else {
+                         flush_run();
+                         run_begin = static_cast<std::size_t>(offset_begin);
+                         run_end   = static_cast<std::size_t>(offset_end);
+                         run_open  = true;
+                       }
+                     }
+                   } else if (type == type_id::LIST) {
+                     flush_run();
+                   }
+                 });
+  flush_run();
+}
+
+std::size_t finalize_purged_column(purge_accumulator const& acc)
+{
+  if (acc.rows == 0) { return 0; }
+  auto const rows       = static_cast<std::size_t>(acc.rows);
+  auto const mask_bytes = acc.mask_retained ? cudf::bitmask_allocation_size_bytes(acc.rows) : 0;
+  auto const type       = acc.node.storage.type().id();
+  if (type == type_id::STRING) {
+    auto const offset_width =
+      acc.payload >= cudf::strings::get_offset64_threshold() ? sizeof(int64_t) : sizeof(int32_t);
+    return reservation_checked_add(
+      mask_bytes,
+      reservation_checked_add(reservation_checked_mul(rows + 1, offset_width),
+                              static_cast<std::size_t>(acc.payload)));
+  }
+  if (type == type_id::LIST) {
+    auto const child_bytes =
+      acc.children.empty() ? 0 : finalize_purged_column(acc.children.front());
+    return reservation_checked_add(
+      mask_bytes,
+      reservation_checked_add(reservation_checked_mul(rows + 1, sizeof(int32_t)), child_bytes));
+  }
+  if (type == type_id::STRUCT) {
+    auto total = mask_bytes;
+    for (auto const& child : acc.children) {
+      total = reservation_checked_add(total, finalize_purged_column(child));
+    }
+    return total;
+  }
+  return reservation_checked_add(
+    mask_bytes, reservation_checked_mul(rows, cudf::size_of(acc.node.storage.type())));
+}
+
+// Bytes that structs::detail::push_down_nulls retains for one input column: the ANDed child
+// masks, or only the replacement column when the pushed view holds non-empty nulls.
+std::size_t retained_push_down_reservation_size(column_view const& col, cuda::stream_ref stream)
+{
+  auto mask_bytes = std::size_t{0};
+  auto root       = [&] {
+    if (col.type().id() == type_id::STRUCT) {
+      return simulate_pushed_column(col, {}, col.offset(), col.size(), mask_bytes);
+    }
+    auto masks = std::vector<bitmask_type const*>{};
+    if (col.nullable()) { masks.push_back(col.null_mask()); }
+    return simulated_column{
+      col, std::move(masks), simulated_null_count::STORED, col.offset(), col.size(), {}};
+  }();
+  if (!simulated_has_nonempty_nulls(root, stream)) { return mask_bytes; }
+
+  auto acc = make_purge_accumulator(root, 0, static_cast<std::size_t>(root.size));
+  accumulate_purged_rows(acc, 0, static_cast<std::size_t>(root.size), stream);
+  return finalize_purged_column(acc);
+}
+
+}  // namespace
+
+std::size_t preprocessed_table::create_reservation_size(table_view const& t,
+                                                        cuda::stream_ref stream)
+{
+  check_eq_compatibility(t);
+
+  // The verticalized schema depends only on the input schema: null push-down rewrites masks and
+  // sanitization replaces a column with a copy of the same schema.
+  auto const verticalized_t =
+    std::get<0>(decompose_structs(remove_struct_child_offsets(t), decompose_lists_column::YES));
+  // create_column_device_views pads the view storage by `alignment - 1` bytes and allocates it as
+  // an aligned buffer whose size is rounded up to `alignment`.
+  constexpr auto alignment = alignof(column_device_view);
+  auto const view_bytes =
+    std::accumulate(verticalized_t.begin(),
+                    verticalized_t.end(),
+                    std::size_t{alignment - 1},
+                    [](std::size_t init, column_view const& col) {
+                      return reservation_checked_add(init, column_device_view::extent(col));
+                    });
+  auto bytes = reservation_checked_add(view_bytes, alignment - 1) & ~(alignment - 1);
+  for (auto const& col : t) {
+    bytes = reservation_checked_add(bytes, retained_push_down_reservation_size(col, stream));
+  }
+  return bytes;
+}
 
 std::shared_ptr<preprocessed_table> preprocessed_table::create(table_view const& t,
                                                                cuda::stream_ref stream,

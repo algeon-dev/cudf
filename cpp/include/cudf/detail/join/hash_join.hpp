@@ -185,9 +185,11 @@ class hash_join {
   bool const _has_nulls;  ///< true if nulls are present in either right table or any left table
   cudf::null_equality const _nulls_equal;  ///< whether to consider nulls as equal
   cudf::table_view _right;                 ///< input table to build the hash map
-  std::shared_ptr<cudf::detail::row::equality::preprocessed_table>
-    _preprocessed_right;        ///< input table preprocssed for row operators
+  // `_impl` owns the constructor's resource and `_preprocessed_right` allocates its retained
+  // storage through a reference to it, so `_impl` is declared first and destroyed last.
   std::unique_ptr<impl> _impl;  ///< CUDA hash table implementation
+  std::shared_ptr<cudf::detail::row::equality::preprocessed_table>
+    _preprocessed_right;  ///< input table preprocssed for row operators
 
   [[nodiscard]] cudf::join_match_context make_match_context(join_kind join,
                                                             cudf::table_view const& left,

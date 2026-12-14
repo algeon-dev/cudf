@@ -68,6 +68,31 @@ cuda::std::uint32_t hash_csr_capacity(size_type rows, double load_factor)
   // Neither requires a power-of-two capacity. Keep one empty slot even at load_factor == 1.
   return static_cast<cuda::std::uint32_t>(requested);
 }
+
+std::size_t checked_add(std::size_t lhs, std::size_t rhs)
+{
+  CUDF_EXPECTS(lhs <= std::numeric_limits<std::size_t>::max() - rhs,
+               "hash join pre-build reservation size overflow",
+               std::overflow_error);
+  return lhs + rhs;
+}
+
+// Mirrors the retained buffers of `hash_join::impl` and the constructor's `_preprocessed_right`.
+// The element types are 4-byte aligned, so the aligned buffers allocate exactly their size.
+std::size_t hash_join_retained_reservation_size(cudf::table_view const& right,
+                                                double load_factor,
+                                                cuda::stream_ref stream)
+{
+  auto const rows = static_cast<std::size_t>(right.num_rows());
+  auto const slot_bytes =
+    std::size_t{hash_csr_capacity(right.num_rows(), load_factor)} * sizeof(hash_table_slot_type);
+  auto const offsets_bytes = (rows + 1) * sizeof(size_type);
+  auto const values_bytes  = rows * sizeof(size_type);
+  auto const preprocessing_bytes =
+    cudf::detail::row::equality::preprocessed_table::create_reservation_size(right, stream);
+  return checked_add(checked_add(slot_bytes, checked_add(offsets_bytes, values_bytes)),
+                     preprocessing_bytes);
+}
 }  // namespace
 
 template <typename Hasher>
@@ -91,10 +116,10 @@ hash_join<Hasher>::hash_join(cudf::table_view const& right,
     _is_empty{right.num_rows() == 0},
     _nulls_equal{compare_nulls},
     _right{right},
-    _preprocessed_right{cudf::detail::row::equality::preprocessed_table::create(
-      _right, stream, cudf::get_current_device_resource_ref())},
     _impl{std::make_unique<impl>(
-      hash_csr_capacity(right.num_rows(), load_factor), right.num_rows(), stream, std::move(mr))}
+      hash_csr_capacity(right.num_rows(), load_factor), right.num_rows(), stream, std::move(mr))},
+    _preprocessed_right{cudf::detail::row::equality::preprocessed_table::create(
+      _right, stream, cudf::memory_resources{_impl->_mr})}
 {
   CUDF_FUNC_RANGE();
   CUDF_EXPECTS(0 != right.num_columns(), "Hash join right table is empty", std::invalid_argument);
@@ -222,6 +247,19 @@ hash_join::hash_join(cudf::table_view const& right,
   : _impl{std::make_unique<impl_type const>(
       right, has_nulls == nullable_join::YES, compare_nulls, load_factor, stream, std::move(mr))}
 {
+}
+
+std::size_t hash_join::pre_build_reservation_size(cudf::table_view const& right,
+                                                  double load_factor,
+                                                  cuda::stream_ref stream,
+                                                  rmm::device_async_resource_ref)
+{
+  CUDF_EXPECTS(0 != right.num_columns(), "Hash join right table is empty", std::invalid_argument);
+  cudf::detail::checked_load_factor(load_factor);
+  CUDF_EXPECTS(!cudf::has_nested_columns(right),
+               "hash join pre-build reservation sizing does not support nested build-key tables",
+               std::invalid_argument);
+  return cudf::detail::hash_join_retained_reservation_size(right, load_factor, stream);
 }
 
 std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,

@@ -15,6 +15,7 @@
 #include <cuda/buffer>
 #include <cuda/stream>
 
+#include <cstddef>
 #include <memory>
 #include <vector>
 
@@ -58,6 +59,25 @@ struct preprocessed_table {
   static std::shared_ptr<preprocessed_table> create(table_view const& table,
                                                     cuda::stream_ref stream,
                                                     cudf::memory_resources mr);
+
+  /**
+   * @brief Returns the exact device bytes that `create` retains for `table` through the output
+   * resource of its `mr` argument.
+   *
+   * Covers the table-device-view storage of the verticalized table, the null masks created by
+   * pushing struct nulls down to children, and the columns that replace inputs holding non-empty
+   * nulls. The call reads null-mask and offset metadata of `table` with device-to-host copies on
+   * `stream` and allocates no device memory.
+   *
+   * @throw std::invalid_argument if `table` fails the same compatibility checks as `create`
+   * @throw std::overflow_error if the byte count is not representable in `std::size_t`
+   *
+   * @param table The table that would be preprocessed
+   * @param stream CUDA stream used to read null-mask and offset metadata
+   * @return Exact retained device bytes
+   */
+  [[nodiscard]] static std::size_t create_reservation_size(table_view const& table,
+                                                           cuda::stream_ref stream);
 
   /**
    * @brief Implicit conversion operator to a `table_device_view` of the preprocessed table.

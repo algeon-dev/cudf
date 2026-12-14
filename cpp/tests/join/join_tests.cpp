@@ -7,10 +7,12 @@
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 #include <cudf_test/testing_main.hpp>
 
 #include <cudf/column/column.hpp>
+#include <cudf/column/column_factories.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
@@ -20,6 +22,7 @@
 #include <cudf/join/sort_merge_join.hpp>
 #include <cudf/join/streaming_hash_join.hpp>
 #include <cudf/sorting.hpp>
+#include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
@@ -27,6 +30,7 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 
@@ -41,6 +45,7 @@
 #include <numeric>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -402,6 +407,214 @@ TEST_F(JoinTest, InvalidLoadFactor)
   // Test load factor > 1
   EXPECT_THROW(cudf::hash_join(t0, cudf::nullable_join::NO, cudf::null_equality::EQUAL, 1.5),
                std::invalid_argument);
+}
+
+namespace {
+
+// Bytes that a hash join built from `build` still holds from its constructor's resource once
+// construction has returned.
+std::size_t measured_hash_join_retained_bytes(cudf::table_view const& build,
+                                              cudf::nullable_join has_nulls,
+                                              cudf::null_equality compare_nulls,
+                                              double load_factor)
+{
+  auto const stream = cudf::get_default_stream();
+  auto build_mr     = rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
+  auto retained     = std::size_t{0};
+  {
+    auto const join =
+      cudf::hash_join(build, has_nulls, compare_nulls, load_factor, stream, build_mr);
+    stream.sync();
+    retained = static_cast<std::size_t>(build_mr.get_bytes_counter().value);
+  }
+  stream.sync();
+  EXPECT_EQ(build_mr.get_bytes_counter().value, 0);
+  return retained;
+}
+
+void expect_hash_join_reservation_matches_build(cudf::table_view const& build, double load_factor)
+{
+  SCOPED_TRACE("rows=" + std::to_string(build.num_rows()) +
+               " load_factor=" + std::to_string(load_factor));
+  auto const predicted = cudf::hash_join::pre_build_reservation_size(
+    build, load_factor, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+  for (auto const compare_nulls : {cudf::null_equality::EQUAL, cudf::null_equality::UNEQUAL}) {
+    EXPECT_EQ(predicted,
+              measured_hash_join_retained_bytes(
+                build, cudf::nullable_join::YES, compare_nulls, load_factor));
+    if (!cudf::has_nested_nulls(build)) {
+      EXPECT_EQ(predicted,
+                measured_hash_join_retained_bytes(
+                  build, cudf::nullable_join::NO, compare_nulls, load_factor));
+    }
+  }
+}
+
+// int32, int64, int8 and string keys with duplicate values; every third row is null when
+// `with_nulls` is set.
+Table make_flat_hash_join_build(cudf::size_type rows, bool with_nulls)
+{
+  auto int32_values = std::vector<int32_t>(rows);
+  auto int64_values = std::vector<int64_t>(rows);
+  auto int8_values  = std::vector<int8_t>(rows);
+  auto strings      = std::vector<std::string>(rows);
+  auto validity     = std::vector<bool>(rows);
+  for (cudf::size_type i = 0; i < rows; ++i) {
+    int32_values[i] = i % 7;
+    int64_values[i] = i % 5;
+    int8_values[i]  = static_cast<int8_t>(i % 3);
+    strings[i]      = "s" + std::to_string(i % 11);
+    validity[i]     = !with_nulls || i % 3 != 0;
+  }
+  CVector cols;
+  cols.push_back(
+    column_wrapper<int32_t>(int32_values.begin(), int32_values.end(), validity.begin()).release());
+  cols.push_back(column_wrapper<int64_t>(int64_values.begin(), int64_values.end()).release());
+  cols.push_back(
+    column_wrapper<int8_t>(int8_values.begin(), int8_values.end(), validity.begin()).release());
+  cols.push_back(strcol_wrapper(strings.begin(), strings.end(), validity.begin()).release());
+  return Table(std::move(cols));
+}
+
+// Builds a strings column whose null rows keep their payload bytes, which libcudf factories never
+// produce. Preprocessing replaces such a column with a sanitized copy.
+template <typename Offset = int32_t>
+std::unique_ptr<cudf::column> make_unsanitized_nullable_strings(
+  std::vector<std::string> const& strings, std::vector<bool> const& validity)
+{
+  auto chars   = std::vector<char>{};
+  auto offsets = std::vector<Offset>{Offset{0}};
+  for (auto const& value : strings) {
+    chars.insert(chars.end(), value.begin(), value.end());
+    offsets.push_back(static_cast<Offset>(offsets.back() + static_cast<Offset>(value.size())));
+  }
+  auto const stream   = cudf::get_default_stream();
+  auto chars_buffer   = rmm::device_buffer{chars.data(), chars.size(), stream};
+  auto offsets_column = column_wrapper<Offset>(offsets.begin(), offsets.end()).release();
+  auto [null_mask, null_count] =
+    cudf::test::detail::make_null_mask(validity.begin(), validity.end());
+  return cudf::make_strings_column(static_cast<cudf::size_type>(strings.size()),
+                                   std::move(offsets_column),
+                                   std::move(chars_buffer),
+                                   null_count,
+                                   std::move(null_mask));
+}
+
+}  // namespace
+
+TEST_F(JoinTest, HashJoinPreBuildReservationSizeMatchesRetainedAllocations)
+{
+  // cudf::test::detail::make_null_mask synchronizes through the driver API, which needs a current
+  // context. Starting with a non-empty table creates one before the empty case runs.
+  for (auto const rows : {1, 0, 5, 7, 1000, 4097}) {
+    for (auto const with_nulls : {false, true}) {
+      auto const build = make_flat_hash_join_build(rows, with_nulls);
+      for (auto const load_factor : {0.5, 1.0, 0.3, 0.75}) {
+        expect_hash_join_reservation_matches_build(build.view(), load_factor);
+      }
+    }
+  }
+}
+
+TEST_F(JoinTest, HashJoinPreBuildReservationSizeMatchesNonEmptyNullStrings)
+{
+  CVector cols;
+  cols.push_back(make_unsanitized_nullable_strings(
+    {"s0", "s1", "retained-null-payload", "s4", "s1"}, {true, true, false, true, true}));
+  cols.push_back(
+    column_wrapper<int32_t>{{3, 1, 2, 0, 3}, {true, false, true, true, true}}.release());
+  Table build(std::move(cols));
+  ASSERT_TRUE(cudf::has_nonempty_nulls(build.view().column(0)));
+
+  for (auto const load_factor : {0.5, 1.0}) {
+    expect_hash_join_reservation_matches_build(build.view(), load_factor);
+  }
+}
+
+TEST_F(JoinTest, HashJoinPreBuildReservationSizeMatchesInt64StringOffsetsPreprocessing)
+{
+  CVector cols;
+  cols.push_back(make_unsanitized_nullable_strings<int64_t>(
+    {"alpha", "retained-null-payload", "omega"}, {true, false, true}));
+  Table build(std::move(cols));
+  ASSERT_EQ(cudf::strings_column_view{build.view().column(0)}.offsets().type().id(),
+            cudf::type_id::INT64);
+  ASSERT_TRUE(cudf::has_nonempty_nulls(build.view().column(0)));
+
+  expect_hash_join_reservation_matches_build(build.view(), 0.5);
+}
+
+TEST_F(JoinTest, HashJoinPreBuildReservationSizeMatchesSlicedStringsAcrossScanChunks)
+{
+  // The non-empty nulls sit before and after the 4096-row metadata chunk boundary, and the slice
+  // offset is not a multiple of the 32-bit mask word.
+  auto strings   = std::vector<std::string>(4135, "v");
+  auto validity  = std::vector<bool>(strings.size(), true);
+  strings[33]    = "retained-null-before-metadata-chunk";
+  validity[33]   = false;
+  strings[4129]  = "retained-null-after-metadata-chunk";
+  validity[4129] = false;
+  CVector cols;
+  cols.push_back(make_unsanitized_nullable_strings(strings, validity));
+  Table source(std::move(cols));
+  auto const build = cudf::slice(source.view(), {31, 4132}).front();
+  ASSERT_GT(build.column(0).offset(), 0);
+  ASSERT_TRUE(cudf::has_nonempty_nulls(build.column(0)));
+
+  expect_hash_join_reservation_matches_build(build, 0.5);
+
+  // A slice that excludes both non-empty nulls keeps the input without sanitization.
+  auto const clean = cudf::slice(source.view(), {34, 4129}).front();
+  ASSERT_FALSE(cudf::has_nonempty_nulls(clean.column(0)));
+  expect_hash_join_reservation_matches_build(clean, 0.5);
+}
+
+TEST_F(JoinTest, HashJoinPreBuildReservationSizeRejectsUnsupportedInputs)
+{
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+
+  EXPECT_THROW(
+    (void)cudf::hash_join::pre_build_reservation_size(cudf::table_view{}, 0.5, stream, mr),
+    std::invalid_argument);
+
+  column_wrapper<int32_t> keys{{3, 1, 2, 0, 3}};
+  auto const flat = cudf::table_view{{keys}};
+  for (auto const load_factor : {-0.1, 0.0, 1.1}) {
+    EXPECT_THROW((void)cudf::hash_join::pre_build_reservation_size(flat, load_factor, stream, mr),
+                 std::invalid_argument);
+  }
+
+  auto child   = column_wrapper<int32_t>{{3, 1, 2, 0, 3}};
+  auto structs = cudf::test::structs_column_wrapper{{child}};
+  EXPECT_THROW(
+    (void)cudf::hash_join::pre_build_reservation_size(cudf::table_view{{structs}}, 0.5, stream, mr),
+    std::invalid_argument);
+
+  auto lists = cudf::test::lists_column_wrapper<int32_t>{{1, 2}, {3}};
+  EXPECT_THROW(
+    (void)cudf::hash_join::pre_build_reservation_size(cudf::table_view{{lists}}, 0.5, stream, mr),
+    std::invalid_argument);
+}
+
+TEST_F(JoinTest, HashJoinPreBuildReservationSizeDoesNotAllocate)
+{
+  CVector cols;
+  cols.push_back(make_unsanitized_nullable_strings({"alpha", "retained-null-payload", "omega"},
+                                                   {true, false, true}));
+  Table build(std::move(cols));
+  ASSERT_TRUE(cudf::has_nonempty_nulls(build.view().column(0)));
+
+  auto current_mr = rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
+  auto target_mr  = rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
+  {
+    cudf::test::scoped_current_device_resource scope{current_mr};
+    EXPECT_GT(cudf::hash_join::pre_build_reservation_size(
+                build.view(), 0.5, cudf::get_default_stream(), target_mr),
+              0);
+  }
+  EXPECT_EQ(current_mr.get_allocations_counter().total, 0);
+  EXPECT_EQ(target_mr.get_allocations_counter().total, 0);
 }
 
 struct JoinParameterizedTest : public JoinTest, public testing::WithParamInterface<algorithm> {};

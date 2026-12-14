@@ -15,9 +15,11 @@
 #include <cudf/utilities/span.hpp>
 
 #include <rmm/device_uvector.hpp>
+#include <rmm/resource_ref.hpp>
 
 #include <cuda/stream>
 
+#include <cstddef>
 #include <optional>
 #include <utility>
 
@@ -114,6 +116,31 @@ class hash_join {
             cuda::stream_ref stream = cudf::get_default_stream(),
             cuda::mr::any_resource<cuda::mr::device_accessible> mr =
               cudf::get_current_device_resource_ref());
+
+  /**
+   * @brief Returns the exact device bytes that constructing a `hash_join` from `right` with
+   * `load_factor` retains through the constructor's `mr`.
+   *
+   * The result covers the hash-table slots, the CSR offsets and row indices, and the preprocessed
+   * right table (table-device-view storage and the sanitized copies of string columns holding
+   * non-empty nulls). Temporary allocations made during construction are not included. The call
+   * reads null-mask and offset metadata of `right` on `stream` and allocates no device memory.
+   *
+   * @throws std::invalid_argument if `right` has no columns, if `load_factor` is not in `(0, 1]`,
+   * or if `right` contains nested columns
+   * @throws std::overflow_error if the hash-table capacity or byte count is not representable
+   *
+   * @param right The right table that will later be passed to the constructor
+   * @param load_factor The hash table occupancy ratio in `(0, 1]`
+   * @param stream CUDA stream used to read null-mask and offset metadata
+   * @param mr Device memory resource the eventual build will use; this call does not allocate from
+   * it
+   * @return Exact retained device bytes
+   */
+  [[nodiscard]] static std::size_t pre_build_reservation_size(cudf::table_view const& right,
+                                                              double load_factor,
+                                                              cuda::stream_ref stream,
+                                                              rmm::device_async_resource_ref mr);
 
   /**
    * Returns the row indices that can be used to construct the result of performing
