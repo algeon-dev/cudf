@@ -24,6 +24,7 @@
 #include <array>
 #include <ranges>
 #include <span>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -1153,6 +1154,27 @@ TEST_F(StringsContainsTests, ExtraLargeRegex)
   {
     auto results = cudf::strings::count_re(strings_view, *prog);
     cudf::test::fixed_width_column_wrapper<int32_t> expected({1, 1, 1, 1, 1, 0});
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+  }
+}
+
+TEST_F(StringsContainsTests, SharedMemoryLimit)
+{
+  cudf::test::strings_column_wrapper strings({"\u4E00b", "\u4E01b"});
+  auto const strings_view = cudf::strings_column_view(strings);
+  cudf::test::fixed_width_column_wrapper<bool> expected({true, false});
+
+  // One more class member per step grows the compiled program by one 8-byte range, from below to
+  // above the shared-memory limit. Every second code point keeps the members from merging.
+  std::string members;
+  for (char32_t member = 0x4E00; member < 0x4E00 + 2 * 255; member += 2) {
+    members += static_cast<char>(0xE0 | (member >> 12));
+    members += static_cast<char>(0x80 | ((member >> 6) & 0x3F));
+    members += static_cast<char>(0x80 | (member & 0x3F));
+    if (members.size() < 3 * 215) { continue; }
+    // the '$' assertion keeps this pattern off the Glushkov engine
+    auto const prog    = cudf::strings::regex_program::create("[" + members + "]b$");
+    auto const results = cudf::strings::contains_re(strings_view, *prog);
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
   }
 }

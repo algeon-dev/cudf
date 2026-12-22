@@ -45,6 +45,11 @@ streams and `cudf::memory_resources`.
   `null_equality::UNEQUAL`, upstream `v26.12.00` crashes in the `filtered_join` constructor or
   throws an internal invariant error on such keys. Drop at the first rebase onto a release that
   contains #25654.
+- **Regex programs of exactly `MAX_SHARED_MEM` bytes**: `reprog_device::compute_shared_memory_size`
+  requests shared memory for a compiled program of exactly 2048 bytes, matching the limit
+  `reprog_device::store` and `load` apply. Upstream requests 0 bytes at that size and the kernel
+  still writes the program to shared memory, which fails with `cudaErrorIllegalAddress` and leaves
+  the process unable to use the device.
 
 ### Workarounds
 
