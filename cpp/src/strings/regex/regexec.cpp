@@ -163,7 +163,7 @@ void reprog_device::set_working_memory(void* buffer, int32_t thread_count, int32
 
 int32_t reprog_device::compute_shared_memory_size() const
 {
-  return _prog_size < MAX_SHARED_MEM ? static_cast<int32_t>(_prog_size) : 0;
+  return _prog_size <= MAX_SHARED_MEM ? static_cast<int32_t>(_prog_size) : 0;
 }
 
 std::size_t reprog_device::compute_working_memory_size(int32_t num_threads, int32_t insts_count)
