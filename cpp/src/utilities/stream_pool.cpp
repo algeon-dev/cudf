@@ -4,6 +4,7 @@
  */
 
 #include <cudf/detail/utilities/getenv_or.hpp>
+#include <cudf/detail/utilities/stream_event.hpp>
 #include <cudf/detail/utilities/stream_pool.hpp>
 #include <cudf/logger.hpp>
 #include <cudf/utilities/default_stream.hpp>
@@ -336,7 +337,22 @@ namespace {
 
 std::atomic<stream_provider_fn> installed_stream_provider{nullptr};
 
+// One mutex covers all streams. Both calls only submit work, so they hold it briefly.
+std::mutex stream_event_mutex;
+
 }  // namespace
+
+cudaError_t record_event(cudaEvent_t event, cudaStream_t stream) noexcept
+{
+  std::lock_guard const lock{stream_event_mutex};
+  return cudaEventRecord(event, stream);
+}
+
+cudaError_t wait_event(cudaStream_t stream, cudaEvent_t event) noexcept
+{
+  std::lock_guard const lock{stream_event_mutex};
+  return cudaStreamWaitEvent(stream, event, 0);
+}
 
 void install_stream_provider(stream_provider_fn provider)
 {
@@ -354,9 +370,8 @@ std::vector<cuda::stream_ref> fork_streams(cuda::stream_ref stream, std::size_t 
   CUDF_EXPECTS(streams.size() == count,
                "fork-stream provider returned the wrong number of streams");
   auto const event = event_for_thread();
-  CUDF_CUDA_TRY(cudaEventRecord(event, stream.get()));
-  std::ranges::for_each(
-    streams, [&](auto& strm) { CUDF_CUDA_TRY(cudaStreamWaitEvent(strm.get(), event, 0)); });
+  CUDF_CUDA_TRY(record_event(event, stream.get()));
+  std::ranges::for_each(streams, [&](auto& strm) { CUDF_CUDA_TRY(wait_event(strm.get(), event)); });
   return streams;
 }
 
@@ -364,8 +379,8 @@ void join_streams(std::span<cuda::stream_ref const> streams, cuda::stream_ref st
 {
   auto const event = event_for_thread();
   std::ranges::for_each(streams, [&](auto& strm) {
-    CUDF_CUDA_TRY(cudaEventRecord(event, strm.get()));
-    CUDF_CUDA_TRY(cudaStreamWaitEvent(stream.get(), event, 0));
+    CUDF_CUDA_TRY(record_event(event, strm.get()));
+    CUDF_CUDA_TRY(wait_event(stream.get(), event));
   });
 }
 

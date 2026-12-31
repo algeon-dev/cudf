@@ -53,6 +53,12 @@ streams and `cudf::memory_resources`.
 
 ### Workarounds
 
+- **Serialized event records and stream waits**: adds `detail::record_event` and
+  `detail::wait_event` (`cudf/detail/utilities/stream_event.hpp`), which hold one process-wide
+  mutex, and uses them in `fork_streams` and `join_streams`. With CUDA driver 595.112.07, an event
+  record that overlaps a wait on the same stream can let `cudaMallocFromPoolAsync` return a block
+  that another stream still uses. RMM and the other libcudf call sites do not take the mutex. Drop
+  it once the minimum supported driver contains a fix.
 - **Shared RMM runtime identity under static third-party builds** (`CUDF_RMM_BUILD_SHARED`,
   default `ON`, forced `OFF` by `CUDF_BUILD_STATIC_DEPS=FORCE`): builds and installs `librmm.so`,
   `nvtx3` and `rapids_logger` when `CUDF_BUILD_STATIC_DEPS=ON`, so `libcudf`, `libcugraph`,
